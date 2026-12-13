@@ -59,9 +59,9 @@ function connectHwSwitches(){
   const startPoll=()=>{
     if(pollTmr)return;
     pollTmr=setInterval(()=>{
-      if(mpNet.wsHw)return;
+      if(mpNet.wsHw){try{clearInterval(pollTmr);}catch(_){}pollTmr=0;return;}
       fetch("/api/in").then(r=>r.json()).then(d=>{if(d&&typeof d.m==="number")applyHwMask(d.m);}).catch(()=>{});
-    },80);
+    },250);
   };
   setTimeout(()=>{
     if(mpNet.wsHw)return;

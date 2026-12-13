@@ -106,17 +106,13 @@ function sendCarState(){
   if(!ws||ws.readyState!==1)return;
   const now=performance.now();
   const qLen=ws.bufferedAmount||0;
-  if(now-mpNet.lastPingTx>=850 && qLen<=384){
-    mpNet.lastPingTx=now;
-    try{ws.send("Q,"+Math.round(now));}catch(_){}
-  }
   if(mpNet.role!=="host"&&mpNet.role!=="drive")return;
   if(!mpNet.peerPresent){
     if(now-mpNet.lastTx>2000 && qLen===0){mpNet.lastTx=now;try{ws.send("P");}catch(_){}}
     return;
   }
   const idle=Math.abs(car.speed)<0.25 && Math.abs(car.yawRate)<0.01 && !brakingNow;
-  const cadence=idle?90:40;
+  const cadence=idle?140:55;
   if(now-mpNet.lastTx<cadence || qLen>192)return;
   mpNet.lastTx=now;
   const lOn=(S.lightsManual!==null?S.lightsManual:!!(BIOMES[S.biomeIdx].lights||WEATHERS[S.weatherIdx].rain))?1:0;
@@ -127,8 +123,20 @@ function sendCarState(){
   try{ws.send(pkt);}catch(_){}
 }
 
+let wsReconnTmr=0, wsPingTmr=0;
+function stopPingTimer(){
+  if(wsPingTmr){try{clearInterval(wsPingTmr);}catch(_){} wsPingTmr=0;}
+}
+function sendPingProbe(){
+  const ws=mpNet.ws;
+  if(!ws||ws.readyState!==1||(ws.bufferedAmount||0)>64)return;
+  const now=performance.now();
+  mpNet.lastPingTx=now;
+  try{ws.send("Q,"+Math.round(now));}catch(_){}
+}
 function closeMpWsClean(){
   clearTimeout(wsReconnTmr);
+  stopPingTimer();
   if(mpNet.ws && (mpNet.ws.readyState===0||mpNet.ws.readyState===1)){
     try{mpNet.ws.close(1000,"bye");}catch(_){}
   }
@@ -138,7 +146,6 @@ if(typeof addEventListener==="function"){
   addEventListener("beforeunload",closeMpWsClean);
 }
 
-let wsReconnTmr=0;
 function connectMpWs(){
   if(typeof location==="undefined"||!location.protocol.startsWith("http")||typeof WebSocket==="undefined")return;
   if(mpNet.rejected)return;
@@ -148,8 +155,9 @@ function connectMpWs(){
     mpNet.ws=ws;
     ws.onopen=()=>{
       mpNet.wsHw=true;
-      mpNet.lastPingTx=performance.now();
-      try{ws.send("Q,"+Math.round(mpNet.lastPingTx));}catch(_){}
+      sendPingProbe();
+      stopPingTimer();
+      wsPingTmr=setInterval(sendPingProbe,950);
     };
     ws.onmessage=ev=>{
       const msg=String(ev.data||"");
@@ -239,6 +247,7 @@ function connectMpWs(){
       }
     };
     ws.onclose=()=>{
+      stopPingTimer();
       if(mpNet.ws===ws)mpNet.ws=null;
       if(!mpNet.rejected){
         mpNet.peerPresent=false; peer.active=false;

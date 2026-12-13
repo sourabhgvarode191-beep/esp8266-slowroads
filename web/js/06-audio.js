@@ -155,6 +155,7 @@ async function precacheMp3s(){
       const key=tr.id+"_"+tr.size;
       let blob=await idbGet(db,key);
       if(!blob){
+        if(mpNet.peerPresent && tr.size>65536)continue;
         if(mpNet.peerPresent)await new Promise(r=>setTimeout(r,140));
         if(mp.uploading)break;
         try{

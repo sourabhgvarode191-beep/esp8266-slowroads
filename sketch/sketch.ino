@@ -19,9 +19,10 @@ const uint8_t DNS_PORT = 53;
 const uint16_t SSE_PORT = 81;
 const uint16_t WS_PORT = 82;
 const uint32_t SAVE_MAGIC = 0x53523832UL; // "SR82"
-const uint32_t IDLE_DROP_MS = 180000UL;   // 3 minutes untouched -> 80 MHz (single-client only)
-const uint32_t RENDER_DROP_MS = 8000UL;   // Drop to 80 MHz after page render settles (single-client only)
+const uint32_t IDLE_DROP_MS = 180000UL;   // 3 minutes untouched -> 80 MHz (no active WS client)
+const uint32_t RENDER_DROP_MS = 8000UL;   // Drop to 80 MHz after page render settles (no active WS client)
 const uint32_t MP_TIMEOUT_MS = 4500UL;    // Free stale WS slot if silent > 4.5s (heartbeat is <= 2s)
+const uint8_t MAX_HTTP_STREAMS = 2;       // Concurrent non-blocking HTTP PROGMEM / LittleFS streams
 
 // Physical switches (active LOW via INPUT_PULLUP -> GND)
 const uint8_t PIN_W = D3; // GPIO0
@@ -48,12 +49,27 @@ struct MpSlot {
   uint16_t rxLen;
 };
 
+struct HttpStreamSlot {
+  WiFiClient client;
+  File file;
+  bool active;
+  bool isProgmem;
+  size_t pgmOff;
+  size_t remaining;
+  uint32_t lastProgressMs;
+  uint8_t buf[512];
+  uint16_t bufLen;
+  uint16_t bufPos;
+};
+
 DNSServer dnsServer;
 ESP8266WebServer server(80);
 WiFiServer hwServer(SSE_PORT);
 WiFiServer wsServer(WS_PORT);
 WiFiClient sseClients[2];
 MpSlot mpSlots[2];
+HttpStreamSlot httpStreams[MAX_HTTP_STREAMS];
+uint8_t apChannel = 1;
 
 SaveData savedState = {SAVE_MAGIC, 0.0f};
 float lastCommittedKm = 0.0f;
@@ -106,6 +122,118 @@ uint8_t activeSlotCount() {
   return c;
 }
 
+uint8_t activeHttpStreamCount() {
+  uint8_t c = 0;
+  for (uint8_t i = 0; i < MAX_HTTP_STREAMS; i++) if (httpStreams[i].active) c++;
+  return c;
+}
+
+void closeHttpStream(uint8_t idx) {
+  HttpStreamSlot& s = httpStreams[idx];
+  if (s.file) s.file.close();
+  s.client = WiFiClient();
+  s.active = false;
+  s.isProgmem = false;
+  s.pgmOff = 0;
+  s.remaining = 0;
+  s.bufLen = 0;
+  s.bufPos = 0;
+  busyTransfer = (activeHttpStreamCount() > 0);
+}
+
+bool startHttpStream(WiFiClient client, bool isProgmem, size_t pgmOff, File file, size_t totalBytes) {
+  int slot = -1;
+  for (uint8_t i = 0; i < MAX_HTTP_STREAMS; i++) {
+    if (!httpStreams[i].active) { slot = i; break; }
+  }
+  if (slot < 0) {
+    // Replace oldest stream slot if all busy
+    uint8_t oldest = 0;
+    for (uint8_t i = 1; i < MAX_HTTP_STREAMS; i++) {
+      if (httpStreams[i].lastProgressMs < httpStreams[oldest].lastProgressMs) oldest = i;
+    }
+    closeHttpStream(oldest);
+    slot = oldest;
+  }
+  HttpStreamSlot& s = httpStreams[slot];
+  s.client = client;
+  s.client.setNoDelay(true);
+  s.file = file;
+  s.isProgmem = isProgmem;
+  s.pgmOff = pgmOff;
+  s.remaining = totalBytes;
+  s.bufLen = 0;
+  s.bufPos = 0;
+  s.lastProgressMs = millis();
+  s.active = true;
+  busyTransfer = true;
+  return true;
+}
+
+void pumpHttpStreams() {
+  uint32_t now = millis();
+  bool anyMp = activeSlotCount() > 0;
+  for (uint8_t i = 0; i < MAX_HTTP_STREAMS; i++) {
+    HttpStreamSlot& s = httpStreams[i];
+    if (!s.active) continue;
+    if (!s.client || !s.client.connected()) {
+      closeHttpStream(i);
+      continue;
+    }
+    if (s.bufPos >= s.bufLen && s.remaining == 0) {
+      if (now - s.lastProgressMs > 800) closeHttpStream(i);
+      continue;
+    }
+    if (now - s.lastProgressMs > 4000) {
+      s.client.stop(1);
+      closeHttpStream(i);
+      continue;
+    }
+
+    int avW = s.client.availableForWrite();
+    // Reserve TCP buffer headroom for WebSocket S,/Q, frames when MP players are active
+    int minAv = (anyMp && !s.isProgmem) ? 512 : 128;
+    if (avW < minAv) continue;
+
+    if (s.bufPos >= s.bufLen && s.remaining > 0) {
+      size_t want = s.remaining < sizeof(s.buf) ? s.remaining : sizeof(s.buf);
+      if (s.isProgmem) {
+        memcpy_P(s.buf, GAME_HTML_GZ + s.pgmOff, want);
+        s.pgmOff += want;
+        s.bufLen = static_cast<uint16_t>(want);
+      } else {
+        int n = s.file.read(s.buf, want);
+        if (n <= 0) {
+          s.remaining = 0;
+          closeHttpStream(i);
+          continue;
+        }
+        s.bufLen = static_cast<uint16_t>(n);
+      }
+      s.bufPos = 0;
+      s.remaining -= s.bufLen;
+    }
+
+    if (s.bufPos < s.bufLen) {
+      size_t pend = static_cast<size_t>(s.bufLen - s.bufPos);
+      size_t cap = static_cast<size_t>(avW);
+      if (anyMp && !s.isProgmem && cap > 512) cap = 512;
+      size_t toSend = pend < cap ? pend : cap;
+      if (toSend > 0) {
+        size_t w = s.client.write(s.buf + s.bufPos, toSend);
+        if (w > 0) {
+          s.bufPos += static_cast<uint16_t>(w);
+          s.lastProgressMs = now;
+          lastActivityMs = now;
+        }
+      }
+    }
+    if (s.bufPos >= s.bufLen && s.remaining == 0 && s.file) {
+      s.file.close();
+    }
+  }
+}
+
 void setCpuMhz(uint8_t mhz) {
   if (cpuMhz == mhz) return;
   system_update_cpu_freq(mhz);
@@ -117,7 +245,7 @@ void markActivity(bool isRenderDone = false) {
   if (cpuMhz != 160) setCpuMhz(160);
   uint32_t now = millis();
   lastActivityMs = now;
-  if (activeSlotCount() >= 2 || WiFi.softAPgetStationNum() >= 2) {
+  if (activeSlotCount() >= 1 || WiFi.softAPgetStationNum() >= 2) {
     pendingRenderDrop = false;
     return;
   }
@@ -200,17 +328,19 @@ void handleHwSse() {
   if (incoming) {
     incoming.setNoDelay(true);
     uint32_t t0 = millis();
-    while (incoming.connected() && incoming.available() && (millis() - t0 < 15)) {
+    while (incoming.connected() && incoming.available() && (millis() - t0 < 6)) {
       String line = incoming.readStringUntil('\n');
       if (line == "\r" || line.length() == 0) break;
     }
-    incoming.print(
-        F("HTTP/1.1 200 OK\r\n"
-          "Content-Type: text/event-stream\r\n"
-          "Cache-Control: no-cache\r\n"
-          "Connection: keep-alive\r\n"
-          "Access-Control-Allow-Origin: *\r\n\r\n"));
-    incoming.printf("data: %u\n\n", stableMask);
+    if (incoming.availableForWrite() >= 140) {
+      incoming.print(
+          F("HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Connection: keep-alive\r\n"
+            "Access-Control-Allow-Origin: *\r\n\r\n"));
+      incoming.printf("data: %u\n\n", stableMask);
+    }
 
     int slot = -1;
     for (int i = 0; i < 2; i++) {
@@ -316,7 +446,9 @@ void broadcastMp3Sync() {
 
 void flushDeferredKm(bool force = false) {
   if (!dirtyKmSave) return;
-  if (!force && activeSlotCount() >= 2 && fabsf(savedState.totalKm - lastCommittedKm) < 5.0f) return;
+  uint8_t cnt = activeSlotCount();
+  float minStep = (cnt >= 2) ? 10.0f : (cnt == 1 ? 2.0f : 0.0f);
+  if (!force && cnt > 0 && fabsf(savedState.totalKm - lastCommittedKm) < minStep) return;
   lastCommittedKm = savedState.totalKm;
   dirtyKmSave = false;
   EEPROM.put(0, savedState);
@@ -388,6 +520,9 @@ void handleWsPayload(int idx, const char* msg, size_t len) {
   uint32_t now = millis();
   mpSlots[idx].lastSeenMs = now;
   mpSlots[idx].txFails = 0;
+  lastActivityMs = now;
+  pendingRenderDrop = false;
+  if (cpuMhz != 160) setCpuMhz(160);
   if (len == 0) return;
 
   // Fast-path non-blocking telemetry relay: S,<x>,<y>,<z>,...
@@ -409,9 +544,9 @@ void handleWsPayload(int idx, const char* msg, size_t len) {
     return;
   }
 
-  // Fast-path RTT ping echo: Q,<ms>
+  // Fast-path non-blocking RTT ping echo: Q,<ms>
   if (len >= 2 && msg[0] == 'Q' && msg[1] == ',') {
-    wsSendFrame(mpSlots[idx].sock, 0x1, msg, len);
+    wsSendFrame(mpSlots[idx].sock, 0x1, msg, len, true);
     return;
   }
 
@@ -472,7 +607,7 @@ void acceptWsClient() {
   String reqLine;
   String wsKey;
   uint32_t t0 = millis();
-  while (inc.connected() && (millis() - t0 < 25)) {
+  while (inc.connected() && (millis() - t0 < 8)) {
     if (!inc.available()) {
       yield();
       continue;
@@ -545,10 +680,9 @@ void acceptWsClient() {
   if (target < 0) {
     // Enforce strict 2-player maximum: notify 3rd client "Not Available" and disconnect
     static const char* FULL_JSON = "{\"t\":\"full\",\"msg\":\"Not Available: 2 Players Already Connected\"}";
-    wsSendFrame(inc, 0x1, FULL_JSON, strlen(FULL_JSON));
-    wsSendFrame(inc, 0x8, "", 0);
-    inc.flush();
-    inc.stop();
+    wsSendFrame(inc, 0x1, FULL_JSON, strlen(FULL_JSON), true);
+    wsSendFrame(inc, 0x8, "", 0, true);
+    inc.stop(2);
     Serial.println(F("MP rejected 3rd client (Room Full 2/2)"));
     return;
   }
@@ -730,14 +864,23 @@ void serveGame() {
   digitalWrite(LED_BUILTIN, LOW);
   server.sendHeader("Content-Encoding", "gzip");
   server.sendHeader("Cache-Control", "no-store");
-  server.send_P(200, PSTR("text/html; charset=utf-8"), reinterpret_cast<PGM_P>(GAME_HTML_GZ), GAME_HTML_GZ_LEN);
+  server.sendHeader("Connection", "close");
+  server.setContentLength(GAME_HTML_GZ_LEN);
+  server.send(200, "text/html; charset=utf-8", "");
+  startHttpStream(server.client(), true, 0, File(), GAME_HTML_GZ_LEN);
   digitalWrite(LED_BUILTIN, HIGH);
 }
 
 void handlePortalRedirect() {
   markActivity(false);
   server.sendHeader("Location", "http://192.168.4.1/", true);
+  server.sendHeader("Connection", "close");
   server.send(302, "text/plain", "");
+}
+
+void handleNoContent() {
+  server.sendHeader("Connection", "close");
+  server.send(204, "text/plain", "");
 }
 
 void handleApiInfo() {
@@ -1053,6 +1196,7 @@ void handleMp3Play() {
   size_t remaining = end - start + 1;
   server.sendHeader("Accept-Ranges", "bytes");
   server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("Connection", "close");
   if (isPartial) {
     server.sendHeader(
         "Content-Range",
@@ -1067,43 +1211,7 @@ void handleMp3Play() {
   }
 
   f.seek(start, SeekSet);
-  WiFiClient client = server.client();
-  client.setNoDelay(true);
-  busyTransfer = true;
-
-  uint8_t buf[1024];
-  uint32_t stallStart = 0;
-  while (remaining > 0 && client.connected()) {
-    size_t toRead = remaining < sizeof(buf) ? remaining : sizeof(buf);
-    int n = f.read(buf, toRead);
-    if (n <= 0) break;
-
-    size_t sent = 0;
-    stallStart = millis();
-    while (sent < static_cast<size_t>(n) && client.connected()) {
-      size_t w = client.write(buf + sent, static_cast<size_t>(n) - sent);
-      if (w > 0) {
-        sent += w;
-        stallStart = millis();
-      } else {
-        if (millis() - stallStart > 3500) break;
-        handleHwSse();
-        handleMpWs();
-        dnsServer.processNextRequest();
-        yield();
-        if (millis() - stallStart > 4) delay(1);
-      }
-    }
-    if (sent < static_cast<size_t>(n)) break;
-    remaining -= sent;
-    lastActivityMs = millis();
-    handleHwSse();
-    handleMpWs();
-    yield();
-  }
-
-  busyTransfer = false;
-  f.close();
+  startHttpStream(server.client(), false, 0, f, remaining);
 }
 
 void handleNotFound() {
@@ -1111,7 +1219,34 @@ void handleNotFound() {
     handlePortalRedirect();
     return;
   }
-  serveGame();
+  server.sendHeader("Connection", "close");
+  server.send(404, "text/plain", "Not found");
+}
+
+uint8_t pickBestApChannel() {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  int n = WiFi.scanNetworks(false, true);
+  static const uint8_t CANDS[3] = {1, 6, 11};
+  int32_t scores[3] = {0, 0, 0};
+  for (int i = 0; i < n; i++) {
+    int ch = WiFi.channel(i);
+    int rssi = WiFi.RSSI(i);
+    int32_t strength = rssi > -100 ? (100 + rssi) : 1;
+    for (int c = 0; c < 3; c++) {
+      int dist = abs(ch - static_cast<int>(CANDS[c]));
+      if (dist <= 4) scores[c] += strength * (5 - dist);
+    }
+  }
+  WiFi.scanDelete();
+  int best = 0;
+  for (int c = 1; c < 3; c++) {
+    if (scores[c] < scores[best]) best = c;
+  }
+  Serial.printf("Wi-Fi scan (%d APs): ch1=%ld ch6=%ld ch11=%ld -> picked ch%u\n",
+                n, static_cast<long>(scores[0]), static_cast<long>(scores[1]),
+                static_cast<long>(scores[2]), CANDS[best]);
+  return CANDS[best];
 }
 }  // namespace
 
@@ -1141,12 +1276,13 @@ void setup() {
   initFs();
 
   WiFi.persistent(false);
+  apChannel = pickBestApChannel();
   WiFi.mode(WIFI_AP);
   WiFi.setPhyMode(WIFI_PHY_MODE_11N);
   WiFi.setOutputPower(20.5f);
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_NETMASK);
-  bool apOk = WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
+  bool apOk = WiFi.softAP(AP_SSID, AP_PASS, apChannel, 0, 4);
 
   dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
   dnsServer.start(DNS_PORT, "*", AP_IP);
@@ -1154,6 +1290,9 @@ void setup() {
   server.collectHeaders("Range");
   server.on("/", HTTP_GET, serveGame);
   server.on("/index.html", HTTP_GET, serveGame);
+  server.on("/favicon.ico", HTTP_GET, handleNoContent);
+  server.on("/apple-touch-icon.png", HTTP_GET, handleNoContent);
+  server.on("/robots.txt", HTTP_GET, handleNoContent);
   server.on("/api/info", HTTP_GET, handleApiInfo);
   server.on("/api/cfg", HTTP_GET, handleApiCfgGet);
   server.on("/api/cfg", HTTP_POST, handleApiCfgPost);
@@ -1184,7 +1323,7 @@ void setup() {
 
   lastActivityMs = millis();
 
-  Serial.printf("AP Started: %s | WPA2 Pass: %s (%s)\n", AP_SSID, AP_PASS, apOk ? "OK" : "FAIL");
+  Serial.printf("AP Started: %s | Ch: %u | WPA2 Pass: %s (%s)\n", AP_SSID, apChannel, AP_PASS, apOk ? "OK" : "FAIL");
   Serial.print(F("Open in browser: http://"));
   Serial.println(WiFi.softAPIP());
   Serial.printf("Switches: D3=W, D2=A, D1=D | LEDs: D0=%ums pulse, D8=MP3 upload | WS Port: %u\n", d0PulseMs, WS_PORT);
@@ -1198,6 +1337,8 @@ void loop() {
   handleMpWs();
   dnsServer.processNextRequest();
   server.handleClient();
+  handleMpWs();
+  pumpHttpStreams();
   handleHwSse();
   handleMpWs();
 
@@ -1220,8 +1361,8 @@ void loop() {
   }
   flushDeferredKm(false);
 
-  // Power-saving CPU governor: NEVER sleep while 2 clients are connected!
-  if (mpCnt >= 2 || clients >= 2) {
+  // Power-saving CPU governor: stay 160 MHz whenever any WS client or transfer is active!
+  if (mpCnt >= 1 || clients >= 2 || activeHttpStreamCount() > 0) {
     if (cpuMhz != 160) setCpuMhz(160);
     lastActivityMs = now;
     pendingRenderDrop = false;
