@@ -19,10 +19,14 @@ const uint32_t SAVE_MAGIC = 0x53523832UL; // "SR82"
 const uint32_t IDLE_DROP_MS = 180000UL;   // 3 minutes untouched -> 80 MHz
 const uint32_t RENDER_DROP_MS = 8000UL;   // Drop to 80 MHz shortly after page render settles
 
-// Physical switch pins (active LOW via INPUT_PULLUP -> GND)
+// Physical switches (active LOW via INPUT_PULLUP -> GND)
 const uint8_t PIN_W = D3; // GPIO0
 const uint8_t PIN_A = D2; // GPIO4
 const uint8_t PIN_D = D1; // GPIO5
+
+// Dedicated LEDs (active HIGH -> LED + resistor -> GND)
+const uint8_t PIN_LED_D0 = D0; // GPIO16: blinks once (10-200ms) on D1/D2/D3 press
+const uint8_t PIN_LED_D8 = D8; // GPIO15: blinks while uploading MP3 files
 
 struct SaveData {
   uint32_t magic;
@@ -42,6 +46,12 @@ bool ledPulseOn = false;
 uint32_t lastStatusMs = 0;
 uint8_t lastClients = 255;
 
+// D0 & D8 LED state
+uint16_t d0PulseMs = 50;
+bool d0Active = false;
+uint32_t d0OffMs = 0;
+bool uploadingNow = false;
+
 // Dynamic CPU power governor (160 MHz active -> 80 MHz battery saver)
 uint8_t cpuMhz = 160;
 uint32_t lastActivityMs = 0;
@@ -49,9 +59,13 @@ uint32_t postRenderAtMs = 0;
 bool pendingRenderDrop = false;
 bool busyTransfer = false;
 
+// Saved user settings JSON persisted in /cfg.txt
+String savedCfgJson = "{}";
+
 // Physical switches & SSE
 uint8_t rawMask = 0;
 uint8_t stableMask = 0;
+uint8_t prevStableMask = 0;
 uint8_t lastPushedMask = 255;
 uint32_t debounceMs = 0;
 uint32_t lastSseBeatMs = 0;
@@ -85,6 +99,15 @@ void markActivity(bool isRenderDone = false) {
   }
 }
 
+void triggerD0Pulse() {
+  uint16_t dur = d0PulseMs;
+  if (dur < 10) dur = 10;
+  if (dur > 200) dur = 200;
+  d0Active = true;
+  d0OffMs = millis() + dur;
+  digitalWrite(PIN_LED_D0, HIGH);
+}
+
 uint8_t readButtonsMask() {
   uint8_t m = 0;
   if (digitalRead(PIN_W) == LOW) m |= 1; // D3 -> W
@@ -112,8 +135,17 @@ void handleHwSse() {
     rawMask = cur;
     debounceMs = now;
   } else if ((now - debounceMs) >= 12 && cur != stableMask) {
+    prevStableMask = stableMask;
     stableMask = cur;
+    if ((stableMask & ~prevStableMask) != 0) {
+      triggerD0Pulse();
+    }
     markActivity(false);
+  }
+
+  if (d0Active && static_cast<int32_t>(now - d0OffMs) >= 0) {
+    d0Active = false;
+    digitalWrite(PIN_LED_D0, LOW);
   }
 
   WiFiClient incoming = hwServer.accept();
@@ -168,19 +200,39 @@ void loadSavedState() {
   }
 }
 
+void parseD0FromCfg(const String& cfg) {
+  int idx = cfg.indexOf("\"d0\":");
+  if (idx >= 0) {
+    long v = strtol(cfg.c_str() + idx + 5, nullptr, 10);
+    if (v >= 10 && v <= 200) d0PulseMs = static_cast<uint16_t>(v);
+  }
+}
+
 void initFs() {
   if (!LittleFS.begin()) {
     Serial.println(F("Formatting LittleFS (3MB)..."));
     LittleFS.format();
     LittleFS.begin();
   }
-  if (!LittleFS.exists("/m")) {
-    LittleFS.mkdir("/m");
+  if (!LittleFS.exists("/m")) LittleFS.mkdir("/m");
+
+  if (LittleFS.exists("/cfg.txt")) {
+    File cf = LittleFS.open("/cfg.txt", "r");
+    if (cf) {
+      String txt = cf.readString();
+      txt.trim();
+      if (txt.startsWith("{") && txt.endsWith("}") && txt.length() < 600) {
+        savedCfgJson = txt;
+        parseD0FromCfg(savedCfgJson);
+      }
+      cf.close();
+    }
   }
+
   FSInfo info;
   LittleFS.info(info);
-  Serial.printf("LittleFS ready: used=%u B / total=%u B\n",
-                static_cast<unsigned>(info.usedBytes), static_cast<unsigned>(info.totalBytes));
+  Serial.printf("LittleFS ready: used=%u B / total=%u B | d0Pulse=%ums\n",
+                static_cast<unsigned>(info.usedBytes), static_cast<unsigned>(info.totalBytes), d0PulseMs);
 }
 
 uint32_t nextTrackId() {
@@ -237,13 +289,47 @@ void handlePortalRedirect() {
 
 void handleApiInfo() {
   markActivity(pendingRenderDrop);
+  String out;
+  out.reserve(320 + savedCfgJson.length());
   char buf[224];
   snprintf(
       buf, sizeof(buf),
-      "{\"ssid\":\"%s\",\"ip\":\"192.168.4.1\",\"chip\":\"%06X\",\"heap\":%u,\"clients\":%u,\"km\":%.2f,\"gz\":%u,\"m\":%u,\"cpu\":%u}",
+      "{\"ssid\":\"%s\",\"ip\":\"192.168.4.1\",\"chip\":\"%06X\",\"heap\":%u,\"clients\":%u,\"km\":%.2f,\"gz\":%u,\"m\":%u,\"cpu\":%u,\"d0\":%u,\"cfg\":",
       AP_SSID, ESP.getChipId(), ESP.getFreeHeap(), WiFi.softAPgetStationNum(),
-      savedState.totalKm, static_cast<unsigned>(GAME_HTML_GZ_LEN), stableMask, cpuMhz);
-  server.send(200, "application/json", buf);
+      savedState.totalKm, static_cast<unsigned>(GAME_HTML_GZ_LEN), stableMask, cpuMhz, d0PulseMs);
+  out += buf;
+  out += savedCfgJson;
+  out += '}';
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", out);
+}
+
+void handleApiCfgGet() {
+  markActivity(false);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", savedCfgJson);
+}
+
+void handleApiCfgPost() {
+  markActivity(false);
+  if (server.hasArg("d")) {
+    String body = server.arg("d");
+    body.trim();
+    if (body.startsWith("{") && body.endsWith("}") && body.length() < 600) {
+      savedCfgJson = body;
+      parseD0FromCfg(savedCfgJson);
+      File cf = LittleFS.open("/cfg.txt", "w");
+      if (cf) {
+        cf.print(savedCfgJson);
+        cf.close();
+      }
+    }
+  }
+  if (server.hasArg("d0")) {
+    long v = server.arg("d0").toInt();
+    if (v >= 10 && v <= 200) d0PulseMs = static_cast<uint16_t>(v);
+  }
+  server.send(200, "application/json", "{\"ok\":true}");
 }
 
 void handleApiIn() {
@@ -338,6 +424,9 @@ void handleMp3UploadChunk() {
   if (up.status == UPLOAD_FILE_START) {
     markActivity(false);
     busyTransfer = true;
+    uploadingNow = true;
+    digitalWrite(PIN_LED_D8, HIGH);
+
     if (upFile) upFile.close();
     upOk = false;
     upOverflow = false;
@@ -346,7 +435,7 @@ void handleMp3UploadChunk() {
 
     FSInfo info;
     LittleFS.info(info);
-    size_t reserve = 12288; // 12 KB LittleFS metadata & sidecar headroom
+    size_t reserve = 16384; // Keep 16 KB headroom for LittleFS metadata & /cfg.txt
     upFreeBudget = (info.totalBytes > info.usedBytes + reserve)
                        ? (info.totalBytes - info.usedBytes - reserve)
                        : 0;
@@ -361,6 +450,7 @@ void handleMp3UploadChunk() {
     upOk = static_cast<bool>(upFile);
   } else if (up.status == UPLOAD_FILE_WRITE) {
     markActivity(false);
+    digitalWrite(PIN_LED_D8, ((millis() / 85) & 1) ? HIGH : LOW);
     yield();
     if (!upOk || upOverflow) return;
     if (upBytes + up.currentSize > upFreeBudget) {
@@ -379,6 +469,8 @@ void handleMp3UploadChunk() {
     upBytes += w;
   } else if (up.status == UPLOAD_FILE_END) {
     busyTransfer = false;
+    uploadingNow = false;
+    digitalWrite(PIN_LED_D8, LOW);
     if (upFile) upFile.close();
     if (upOk && !upOverflow && upBytes > 0) {
       String metaPath = "/m/t_" + String(upId) + ".txt";
@@ -392,6 +484,8 @@ void handleMp3UploadChunk() {
     }
   } else if (up.status == UPLOAD_FILE_ABORTED) {
     busyTransfer = false;
+    uploadingNow = false;
+    digitalWrite(PIN_LED_D8, LOW);
     if (upFile) upFile.close();
     if (upPath.length()) LittleFS.remove(upPath);
     upOk = false;
@@ -400,6 +494,8 @@ void handleMp3UploadChunk() {
 
 void handleMp3UploadDone() {
   busyTransfer = false;
+  uploadingNow = false;
+  digitalWrite(PIN_LED_D8, LOW);
   FSInfo info;
   LittleFS.info(info);
   size_t freeB = info.totalBytes > info.usedBytes ? (info.totalBytes - info.usedBytes) : 0;
@@ -559,18 +655,23 @@ void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
   digitalWrite(LED_BUILTIN, LOW);
 
+  pinMode(PIN_LED_D0, OUTPUT);
+  digitalWrite(PIN_LED_D0, LOW);
+  pinMode(PIN_LED_D8, OUTPUT);
+  digitalWrite(PIN_LED_D8, LOW);
+
   system_update_cpu_freq(160);
   cpuMhz = 160;
 
   pinMode(PIN_W, INPUT_PULLUP);
   pinMode(PIN_A, INPUT_PULLUP);
   pinMode(PIN_D, INPUT_PULLUP);
-  stableMask = rawMask = readButtonsMask();
+  prevStableMask = stableMask = rawMask = readButtonsMask();
 
   Serial.begin(115200);
   delay(100);
   Serial.println();
-  Serial.println(F("=== SlowRoads ESP8266 NodeMCU 12E (3MB LittleFS + MP3 + PowerGov) ==="));
+  Serial.println(F("=== SlowRoads ESP8266 NodeMCU 12E (3MB LittleFS + MP3 + LEDs + Cfg) ==="));
 
   loadSavedState();
   initFs();
@@ -588,6 +689,8 @@ void setup() {
   server.on("/", HTTP_GET, serveGame);
   server.on("/index.html", HTTP_GET, serveGame);
   server.on("/api/info", HTTP_GET, handleApiInfo);
+  server.on("/api/cfg", HTTP_GET, handleApiCfgGet);
+  server.on("/api/cfg", HTTP_POST, handleApiCfgPost);
   server.on("/api/in", HTTP_GET, handleApiIn);
   server.on("/api/save", HTTP_POST, handleApiSave);
 
@@ -616,8 +719,8 @@ void setup() {
   Serial.printf("AP Started: %s (%s)\n", AP_SSID, apOk ? "OK" : "FAIL");
   Serial.print(F("Open in browser: http://"));
   Serial.println(WiFi.softAPIP());
-  Serial.printf("HW Switch Pins: D3=W(GPIO%u), D2=A(GPIO%u), D1=D(GPIO%u)\n", PIN_W, PIN_A, PIN_D);
-  Serial.printf("Embedded game size: %u B (gzip) | Free heap: %u B | CPU: %u MHz\n",
+  Serial.printf("Switches: D3=W, D2=A, D1=D | LEDs: D0=%ums pulse, D8=MP3 upload\n", d0PulseMs);
+  Serial.printf("Embedded game: %u B (gzip) | Free heap: %u B | CPU: %u MHz\n",
                 static_cast<unsigned>(GAME_HTML_GZ_LEN), ESP.getFreeHeap(), cpuMhz);
 
   digitalWrite(LED_BUILTIN, HIGH);
@@ -638,9 +741,7 @@ void loop() {
                   clients, ESP.getFreeHeap(), cpuMhz);
   }
 
-  // Power-saving CPU governor:
-  // 1) After client connects & renders initial page + metadata, drop 160 -> 80 MHz
-  // 2) After 3 minutes untouched (no requests/inputs), drop 160 -> 80 MHz
+  // Power-saving CPU governor (160 MHz -> 80 MHz after render or 3 min idle)
   if (!busyTransfer && cpuMhz == 160) {
     if (pendingRenderDrop && (now - postRenderAtMs >= RENDER_DROP_MS)) {
       pendingRenderDrop = false;
@@ -657,7 +758,7 @@ void loop() {
     ledOffMs = now + 18;
     digitalWrite(LED_BUILTIN, LOW);
   }
-  if (ledPulseOn && (int32_t)(now - ledOffMs) >= 0) {
+  if (ledPulseOn && static_cast<int32_t>(now - ledOffMs) >= 0) {
     ledPulseOn = false;
     digitalWrite(LED_BUILTIN, HIGH);
   }

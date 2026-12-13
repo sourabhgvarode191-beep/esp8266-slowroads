@@ -108,6 +108,13 @@ input[type=range]{width:120px;accent-color:var(--acc)}
 .toast{position:fixed;bottom:max(56px,calc(env(safe-area-inset-bottom) + 44px));left:50%;transform:translateX(-50%) translateY(6px);background:rgba(15,19,27,0.78);backdrop-filter:blur(8px);border:1px solid var(--bd);border-radius:999px;padding:5px 14px;font-size:12px;font-weight:600;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;white-space:nowrap;z-index:30}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 
+/* Glassmorphic Confirmation Dialog for Deleting MP3s */
+.conf-bg{position:fixed;inset:0;background:rgba(8,10,16,0.48);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;z-index:50}
+.conf-bg.open{display:flex}
+.conf-box{width:min(320px,calc(100vw - 32px));background:rgba(18,22,32,0.86);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.22);border-radius:18px;padding:16px;box-shadow:0 16px 40px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:12px;font-size:13px}
+.conf-acts{display:flex;justify-content:flex-end;gap:8px}
+.btn.danger{background:rgba(255,82,82,0.28);border-color:rgba(255,110,110,0.65);color:#ffd2d2}
+
 /* Touch controls (OFF by default) */
 .touch-ui{position:fixed;inset:0;pointer-events:none;display:none;z-index:14}
 .touch-ui.show{display:block}
@@ -302,6 +309,7 @@ input[type=range]{width:120px;accent-color:var(--acc)}
   </div>
 
   <div class="sec-lbl">Controls &amp; ESP Switches</div>
+  <div class="row"><span>D0 LED Pulse (<b id="d0Val">50</b>ms)</span><input type="range" id="rngD0" min="10" max="200" step="5" value="50"></div>
   <div class="row">
     <span>Touch Pad</span>
     <div class="seg" id="segTouch">
@@ -335,6 +343,16 @@ input[type=range]{width:120px;accent-color:var(--acc)}
 </div>
 
 <div class="toast" id="toast"></div>
+
+<div class="conf-bg" id="confDlg">
+  <div class="conf-box">
+    <div id="confMsg">Are you sure you want to delete this audio file?</div>
+    <div class="conf-acts">
+      <button class="btn" id="confCancel">Cancel</button>
+      <button class="btn danger" id="confOk">Delete</button>
+    </div>
+  </div>
+</div>
 
 <div class="touch-ui" id="touchUi">
   <div class="pad-left">
@@ -557,6 +575,9 @@ const S={
   steerSens:1.0,
   touchOn:false,
   spaceMode:"auto",
+  d0:50,
+  mpMode:0,
+  mpVol:0.85,
   uiOpen:false,
   tripM:0,
   totalM:parseFloat(localStorage.getItem("sr_total_m")||"0")||0,
@@ -948,8 +969,8 @@ const waterVbo=(()=>{
 const DS=4.0;
 const ROAD_HW=4.5;
 const SHLD_HW=6.2;
-const CHUNK_CELLS=12;
-const CELL_SZ=18.0;
+const CHUNK_CELLS=16;
+const CELL_SZ=10.0;
 const CHUNK_SZ=CHUNK_CELLS*CELL_SZ;
 const ROAD_CHUNK_SEGS=24;
 
@@ -1110,7 +1131,7 @@ function findNearestNode(wx,wz){
     if(nd.z<wz)lo=mid+1; else hi=mid;
   }
   let bestK=lo, bestD2=1e18;
-  for(let k=lo-4;k<=lo+4;k++){
+  for(let k=lo-10;k<=lo+10;k++){
     const nd=getNode(k);
     const dx=wx-nd.x, dz=wz-nd.z, d2=dx*dx+dz*dz;
     if(d2<bestD2){bestD2=d2;bestK=k;}
@@ -1128,6 +1149,11 @@ function projectToRoad(wx,wz){
     const ux=n0.x-nPrev.x, uz=n0.z-nPrev.z, ul2=ux*ux+uz*uz||1;
     t=((wx-nPrev.x)*ux+(wz-nPrev.z)*uz)/ul2;
     a=nPrev; b=n0;
+  }else if(t>1){
+    const n2=getNode(k+2);
+    const wx2=n2.x-n1.x, wz2=n2.z-n1.z, wl2=wx2*wx2+wz2*wz2||1;
+    t=((wx-n1.x)*wx2+(wz-n1.z)*wz2)/wl2;
+    a=n1; b=n2;
   }
   t=clamp(t,0,1);
   const rx=lerp(a.x,b.x,t), rz=lerp(a.z,b.z,t), ry=lerp(a.y,b.y,t);
@@ -1138,26 +1164,36 @@ function projectToRoad(wx,wz){
   return{s:lerp(a.s,b.s,t),k:a.k,rx,ry,rz,tx:ftx,tz:ftz,nx:fnx,nz:fnz,signedLat:dx*fnx+dz*fnz,dist:Math.hypot(dx,dz),bank:lerp(a.bank,b.bank,t),isBridge:a.isBridge||b.isBridge,curv:lerp(a.curv,b.curv,t),bump};
 }
 
+// Strict 16m flat road corridor (>14.1m cell diagonal) grading gently out to 46m so mountain triangles NEVER enter the road!
 function blendedTerrainH(wx,wz,proj){
   const raw=rawTerrainH(wx,wz);
   const p=proj||projectToRoad(wx,wz);
   const d=p.dist;
-  if(d>=38.0)return raw;
-  const target=Math.min(raw, p.ry-1.6);
-  if(d<=12.5)return target;
-  const t=smooth(12.5,38.0,d);
-  return lerp(target, raw, t*(0.30+0.70*t));
+  if(d>=46.0)return raw;
+  const target=Math.min(raw, p.ry-2.0);
+  if(d<=16.0)return target;
+  const t=smooth(16.0,46.0,d);
+  return lerp(target, raw, t*t);
 }
 
 function sampleSurface(wx,wz){
   const p=projectToRoad(wx,wz);
   const ad=Math.abs(p.signedLat);
+  const shEdgeY=p.ry+p.bank*clamp(p.signedLat,-ROAD_HW,ROAD_HW)-(ad>ROAD_HW?(Math.min(ad,SHLD_HW)-ROAD_HW)*0.11:0);
   if(ad<=SHLD_HW){
-    const roadY=p.ry+p.bank*clamp(p.signedLat,-ROAD_HW,ROAD_HW)-(ad>ROAD_HW?(ad-ROAD_HW)*0.11:0)+(ad<=ROAD_HW?p.bump:0);
-    return{y:roadY,onRoad:ad<=ROAD_HW+0.25,onShld:ad<=SHLD_HW,isBridge:p.isBridge,p};
+    return{y:shEdgeY,onRoad:ad<=ROAD_HW+0.25,onShld:ad<=SHLD_HW,isBridge:p.isBridge,p};
   }
   if(p.isBridge)return{y:rawTerrainH(wx,wz),onRoad:false,onShld:false,isBridge:false,p};
-  return{y:blendedTerrainH(wx,wz,p),onRoad:false,onShld:false,isBridge:false,p};
+  const terrY=blendedTerrainH(wx,wz,p);
+  // Smooth roadside embankment continuity from 6.2m shoulder out to 14.5m so car never dives at shoulder edge!
+  if(ad<=15.0){
+    const rawOut=rawTerrainH(p.rx+Math.sign(p.signedLat)*p.nx*14.5, p.rz+Math.sign(p.signedLat)*p.nz*14.5);
+    const embOut=Math.min(p.ry-2.3, rawOut-1.1);
+    const frac=clamp((ad-SHLD_HW)/(14.5-SHLD_HW),0,1);
+    const embY=lerp(shEdgeY, embOut, frac);
+    return{y:Math.max(embY, terrY),onRoad:false,onShld:false,isBridge:false,p};
+  }
+  return{y:terrY,onRoad:false,onShld:false,isBridge:false,p};
 }
 
 /* ==================== Chunk Builders ==================== */
@@ -1255,6 +1291,7 @@ function buildTerrainChunk(cx,cz){
     }
   }
 
+  const obs=[];
   const propCount=Math.floor((S.qual===0?8:S.qual===1?14:20)*B.density);
   for(let p=0;p<propCount;p++){
     const px=x0+rng()*CHUNK_SZ, pz=z0+rng()*CHUNK_SZ;
@@ -1265,11 +1302,14 @@ function buildTerrainChunk(cx,cz){
     if(rng()<0.22){
       const bs=0.8+rng()*1.4;
       mb.foliage(px,py+bs*0.28,pz,bs*1.1,bs*0.65,bs*0.95,B.rock[0],B.rock[1],B.rock[2],rng);
+      obs.push({x:px,z:pz,r:bs*0.85});
     }else{
       addTreeProp(mb,px,py-0.25,pz,B.tree,rng);
+      obs.push({x:px,z:pz,r:B.tree===1?0.55:0.7});
     }
   }
-  return mb.upload();
+  const res=mb.upload();
+  return res?{vbo:res.vbo,count:res.count,obs}:null;
 }
 
 function buildRoadChunk(rcIdx){
@@ -1547,13 +1587,23 @@ function resetToRoad(){
   const pr=projectToRoad(car.x,car.z), lo=laneOffset();
   car.x=pr.rx+pr.nx*lo;
   car.z=pr.rz+pr.nz*lo;
-  car.y=pr.ry+pr.bank*lo;
-  car.prevGY=car.y;
   car.yaw=Math.atan2(pr.tx,pr.tz);
-  car.vx=0; car.vy=0; car.vz=0; car.speed=0; car.pitch=0; car.roll=0; car.grounded=true; car.bumpSusp=0;
-  cam.x=car.x-Math.sin(car.yaw)*8.5;
-  cam.z=car.z-Math.cos(car.yaw)*8.5;
+  const def=CAR_DEFS[S.carIdx], nfx=Math.sin(car.yaw), nfz=Math.cos(car.yaw), nrx=Math.cos(car.yaw), nrz=-Math.sin(car.yaw);
+  const hw=def.wid*0.42, hl=def.len*0.36;
+  const hFL=sampleSurface(car.x+nfx*hl-nrx*hw, car.z+nfz*hl-nrz*hw).y;
+  const hFR=sampleSurface(car.x+nfx*hl+nrx*hw, car.z+nfz*hl+nrz*hw).y;
+  const hRL=sampleSurface(car.x-nfx*hl-nrx*hw, car.z-nfz*hl-nrz*hw).y;
+  const hRR=sampleSurface(car.x-nfx*hl+nrx*hw, car.z-nfz*hl+nrz*hw).y;
+  car.y=(hFL+hFR+hRL+hRR)*0.25;
+  car.prevGY=car.y;
+  car.pitch=-Math.atan2((hFL+hFR)*0.5-(hRL+hRR)*0.5, hl*2);
+  car.roll=Math.atan2((hFR+hRR)*0.5-(hFL+hRL)*0.5, hw*2);
+  car.vx=0; car.vy=0; car.vz=0; car.speed=0; car.steer=0; car.grounded=true; car.bumpSusp=0;
+  car.s=pr.s; car.onRoad=true; car.isBridge=pr.isBridge;
+  cam.x=car.x-nfx*8.5;
+  cam.z=car.z-nfz*8.5;
   cam.y=car.y+3.2;
+  cam.tx=car.x+nfx*7.5; cam.ty=car.y+1.0; cam.tz=car.z+nfz*7.5;
 }
 
 /* ==================== Web Audio Engine & Apple-Style MP3 Player ==================== */
@@ -1655,7 +1705,7 @@ function renderTrackList(){
     const nm=document.createElement("span"); nm.className="trk-name"; nm.textContent=(i+1)+". "+tr.name;
     const sz=document.createElement("span"); sz.className="trk-sz"; sz.textContent=(tr.size/1024).toFixed(0)+"KB";
     const del=document.createElement("button"); del.className="trk-del"; del.textContent="✕";
-    del.onclick=(ev)=>{ev.stopPropagation();deleteTrack(tr.id);};
+    del.onclick=(ev)=>{ev.stopPropagation();deleteTrack(tr.id,tr.name);};
     row.onclick=()=>{playTrack(i);};
     row.appendChild(nm); row.appendChild(sz); row.appendChild(del);
     elTrackList.appendChild(row);
@@ -1704,17 +1754,27 @@ function seekFraction(frac){
   mp.audio.currentTime=clamp(frac,0,0.99)*mp.audio.duration;
   showMpPopup(true);
 }
+let confFn=null;
+const elConf=document.getElementById("confDlg"), elConfMsg=document.getElementById("confMsg");
+document.getElementById("confCancel").onclick=()=>{elConf.classList.remove("show");confFn=null;};
+document.getElementById("confOk").onclick=()=>{const fn=confFn;elConf.classList.remove("show");confFn=null;if(fn)fn();};
+elConf.onclick=e=>{if(e.target===elConf){elConf.classList.remove("show");confFn=null;}};
+function confirmDel(msg,fn){elConfMsg.textContent=msg;confFn=fn;elConf.classList.add("show");}
+
 function setMpMode(m){
-  mp.mode=((m%4)+4)%4;
+  mp.mode=((m%4)+4)%4; S.mpMode=mp.mode;
   if(mp.audio)mp.audio.loop=(mp.mode===3);
   elMpMode.textContent=MODE_SHORT[mp.mode];
   elMpModeLbl.textContent=MODE_NAMES[mp.mode];
   [...document.getElementById("segMpMode").children].forEach(b=>b.classList.toggle("act",+b.dataset.m===mp.mode));
   showMpPopup(true);
+  saveCfg();
 }
-function deleteTrack(id){
+function deleteTrack(id,name){
   if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
-  fetch("/api/mp3/delete?id="+id,{method:"POST"}).then(()=>fetchMp3List()).catch(()=>{});
+  confirmDel(`Are you sure you want to delete "${name||"this audio file"}"?`,()=>{
+    fetch("/api/mp3/delete?id="+id,{method:"POST"}).then(()=>fetchMp3List()).catch(()=>{});
+  });
 }
 if(mp.audio){
   mp.audio.volume=0.85;
@@ -1755,12 +1815,14 @@ document.getElementById("segMpMode").onclick=e=>{
   const m=e.target.dataset.m; if(m===undefined)return;
   setMpMode(+m);
 };
-document.getElementById("rngVol").oninput=e=>{if(mp.audio)mp.audio.volume=+e.target.value;};
+document.getElementById("rngVol").oninput=e=>{S.mpVol=+e.target.value;if(mp.audio)mp.audio.volume=S.mpVol;saveCfg();};
 document.getElementById("btnClrMp3").onclick=()=>{
-  if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
-  if(mp.audio){mp.audio.pause();mp.audio.src="";}
-  mp.idx=-1; elMpTitle.textContent="No Track Loaded";
-  fetch("/api/mp3/clear",{method:"POST"}).then(()=>fetchMp3List()).catch(()=>{});
+  if(typeof location==="undefined"||!location.protocol.startsWith("http")||mp.tracks.length===0)return;
+  confirmDel(`Are you sure you want to delete all ${mp.tracks.length} audio file(s)?`,()=>{
+    if(mp.audio){mp.audio.pause();mp.audio.src="";}
+    mp.idx=-1; elMpTitle.textContent="No Track Loaded";
+    fetch("/api/mp3/clear",{method:"POST"}).then(()=>fetchMp3List()).catch(()=>{});
+  });
 };
 document.getElementById("mp3Input").onchange=async e=>{
   const files=[...e.target.files];
@@ -1926,6 +1988,7 @@ function setBiome(idx){
   elBiome.textContent=BIOMES[S.biomeIdx].name;
   rebuildTerrainOnly();
   syncDrawer();
+  saveCfg();
   toast("World: "+BIOMES[S.biomeIdx].name);
 }
 function cycleBiome(){setBiome(S.biomeIdx+1);}
@@ -1936,6 +1999,7 @@ function setWeather(idx){
   for(const c of cloudChunks.values())delBuf(c);
   cloudChunks.clear();
   syncDrawer();
+  saveCfg();
   toast("Weather: "+WEATHERS[S.weatherIdx].name);
 }
 
@@ -1943,6 +2007,7 @@ function setCar(idx){
   S.carIdx=(idx+CAR_DEFS.length)%CAR_DEFS.length;
   buildVehicleMeshes();
   syncDrawer();
+  saveCfg();
   toast("Vehicle: "+CAR_DEFS[S.carIdx].name);
 }
 function cycleCar(){setCar(S.carIdx+1);}
@@ -1952,6 +2017,7 @@ function setCam(idx){
   elCamChip.textContent=CAM_NAMES[S.camIdx];
   document.getElementById("btnCam").innerHTML=CAM_NAMES[S.camIdx]+' <span class="kbd">C</span>';
   syncDrawer();
+  saveCfg();
   toast("View: "+CAM_NAMES[S.camIdx]);
 }
 function cycleCam(){setCam(S.camIdx+1);}
@@ -1965,6 +2031,7 @@ function setAssist(m){
   bt.innerHTML=nm+' <span class="kbd">F</span>';
   bt.classList.toggle("on",S.assist>0);
   syncDrawer();
+  saveCfg();
   toast(S.assist===0?"Manual Control":S.assist===1?"Auto-Steer Lane Assist":S.assist===2?`Cruise Control (${Math.round(S.cruiseSpd*3.6)} km/h)`:"Autopilot ON");
 }
 function toggleAssist(){setAssist(S.assist+1);}
@@ -1973,12 +2040,14 @@ function toggleLights(){
   const cur=S.lightsManual!==null?S.lightsManual:!!BIOMES[S.biomeIdx].lights;
   S.lightsManual=!cur;
   document.getElementById("btnLights").classList.toggle("on",S.lightsManual);
+  saveCfg();
   toast(S.lightsManual?"Headlights ON":"Headlights OFF");
 }
 function toggleMute(){
   S.muted=!S.muted;
   if(!S.muted)initAudio();
   document.getElementById("btnMute").classList.toggle("on",!S.muted);
+  saveCfg();
   toast(S.muted?"Sound Muted":"Sound ON");
 }
 function newWorld(){
@@ -2008,7 +2077,7 @@ const swEl=document.getElementById("swatches");
 CAR_PAINTS.forEach((c,i)=>{
   const d=document.createElement("div"); d.className="sw";
   d.style.background=`rgb(${(c[0]*255)|0},${(c[1]*255)|0},${(c[2]*255)|0})`;
-  d.onclick=()=>{S.paintIdx=i;buildVehicleMeshes();syncDrawer();};
+  d.onclick=()=>{S.paintIdx=i;buildVehicleMeshes();syncDrawer();saveCfg();};
   swEl.appendChild(d);
 });
 
@@ -2044,43 +2113,130 @@ document.getElementById("segSide").onclick=e=>{
   [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.s===S.driveSide));
   buildVehicleMeshes();
   resetToRoad();
+  saveCfg();
   toast(S.driveSide===0?"Left Lane (RHD)":"Right Lane (LHD)");
 };
 document.getElementById("segQual").onclick=e=>{
   const q=e.target.dataset.q; if(q===undefined)return;
-  S.qual=+q; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.q===S.qual)); resize();
+  S.qual=+q; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.q===S.qual)); resize(); saveCfg();
 };
 document.getElementById("segRange").onclick=e=>{
   const r=e.target.dataset.r; if(r===undefined)return;
-  S.drawRad=+r; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.r===S.drawRad));
+  S.drawRad=+r; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.r===S.drawRad)); saveCfg();
 };
 document.getElementById("segTone").onclick=e=>{
   const t=e.target.dataset.t; if(t===undefined)return;
-  S.tone=+t; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.t===S.tone));
+  S.tone=+t; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.t===S.tone)); saveCfg();
 };
 document.getElementById("segFx").onclick=e=>{
   const f=e.target.dataset.f; if(f===undefined)return;
-  S.fxLevel=+f; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.f===S.fxLevel));
+  S.fxLevel=+f; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.f===S.fxLevel)); saveCfg();
 };
 document.getElementById("segShad").onclick=e=>{
   const s=e.target.dataset.s; if(s===undefined)return;
-  S.shadowsOn=+s; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.s===S.shadowsOn));
+  S.shadowsOn=+s; [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",+b.dataset.s===S.shadowsOn)); saveCfg();
 };
-document.getElementById("rngFov").oninput=e=>{S.baseFov=+e.target.value;};
-document.getElementById("rngSteer").oninput=e=>{S.steerSens=+e.target.value;};
+document.getElementById("rngFov").oninput=e=>{S.baseFov=+e.target.value; saveCfg();};
+document.getElementById("rngSteer").oninput=e=>{S.steerSens=+e.target.value; saveCfg();};
+document.getElementById("rngD0").oninput=e=>{
+  S.d0=clamp(+e.target.value,10,200)|0;
+  document.getElementById("d0Val").textContent=S.d0;
+  saveCfg();
+};
 document.getElementById("segTouch").onclick=e=>{
   const t=e.target.dataset.t; if(!t)return;
   S.touchOn=(t==="on");
   [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",b.dataset.t===t));
   elTouch.classList.toggle("show",S.touchOn);
+  saveCfg();
 };
 document.getElementById("segSpace").onclick=e=>{
   const sp=e.target.dataset.sp; if(!sp)return;
   S.spaceMode=sp;
   [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",b.dataset.sp===sp));
+  saveCfg();
 };
 
-/* ==================== ESP8266 API Sync ==================== */
+/* ==================== Persistent Config & ESP8266 API Sync ==================== */
+const CFG_KEYS=["biomeIdx","weatherIdx","carIdx","paintIdx","camIdx","assist","driveSide","lightsManual","muted","qual","drawRad","tone","fxLevel","shadowsOn","baseFov","steerSens","touchOn","spaceMode","d0","mpMode","mpVol"];
+let cfgTmr=0;
+function gatherCfg(){const o={}; CFG_KEYS.forEach(k=>o[k]=S[k]); return o;}
+function saveCfg(){
+  const txt=JSON.stringify(gatherCfg());
+  try{localStorage.setItem("sr_cfg",txt);}catch(_){}
+  if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
+  clearTimeout(cfgTmr);
+  cfgTmr=setTimeout(()=>{
+    fetch("/api/cfg",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"d="+encodeURIComponent(txt)+"&d0="+S.d0}).catch(()=>{});
+  },350);
+}
+function applyCfg(c,isBoot){
+  if(!c||typeof c!=="object")return;
+  const prevB=S.biomeIdx, prevW=S.weatherIdx, prevCar=S.carIdx, prevPt=S.paintIdx, prevSide=S.driveSide, prevQ=S.qual;
+  if(typeof c.biomeIdx==="number") S.biomeIdx=((c.biomeIdx|0)%BIOMES.length+BIOMES.length)%BIOMES.length;
+  if(typeof c.weatherIdx==="number") S.weatherIdx=((c.weatherIdx|0)%WEATHERS.length+WEATHERS.length)%WEATHERS.length;
+  if(typeof c.carIdx==="number") S.carIdx=((c.carIdx|0)%CAR_DEFS.length+CAR_DEFS.length)%CAR_DEFS.length;
+  if(typeof c.paintIdx==="number") S.paintIdx=((c.paintIdx|0)%CAR_PAINTS.length+CAR_PAINTS.length)%CAR_PAINTS.length;
+  if(typeof c.camIdx==="number") S.camIdx=((c.camIdx|0)%CAM_NAMES.length+CAM_NAMES.length)%CAM_NAMES.length;
+  if(typeof c.assist==="number") S.assist=clamp(c.assist|0,0,3);
+  if(typeof c.driveSide==="number") S.driveSide=c.driveSide?1:0;
+  if(c.lightsManual===null||typeof c.lightsManual==="boolean") S.lightsManual=c.lightsManual;
+  if(typeof c.muted==="boolean") S.muted=c.muted;
+  if(typeof c.qual==="number") S.qual=clamp(c.qual|0,0,2);
+  if(typeof c.drawRad==="number") S.drawRad=clamp(c.drawRad|0,2,4);
+  if(typeof c.tone==="number") S.tone=clamp(c.tone|0,0,3);
+  if(typeof c.fxLevel==="number") S.fxLevel=clamp(c.fxLevel|0,0,2);
+  if(typeof c.shadowsOn==="number") S.shadowsOn=c.shadowsOn?1:0;
+  if(typeof c.baseFov==="number") S.baseFov=clamp(c.baseFov,50,84);
+  if(typeof c.steerSens==="number") S.steerSens=clamp(c.steerSens,0.6,1.6);
+  if(typeof c.touchOn==="boolean") S.touchOn=c.touchOn;
+  if(c.spaceMode==="auto"||c.spaceMode==="music"||c.spaceMode==="brake") S.spaceMode=c.spaceMode;
+  if(typeof c.d0==="number") S.d0=clamp(c.d0|0,10,200);
+  if(typeof c.mpMode==="number") S.mpMode=clamp(c.mpMode|0,0,3);
+  if(typeof c.mpVol==="number") S.mpVol=clamp(c.mpVol,0,1);
+  try{localStorage.setItem("sr_cfg",JSON.stringify(gatherCfg()));}catch(_){}
+
+  elBiome.textContent=BIOMES[S.biomeIdx].name;
+  elWeather.textContent=WEATHERS[S.weatherIdx].name;
+  elCamChip.textContent=CAM_NAMES[S.camIdx];
+  document.getElementById("btnCam").innerHTML=CAM_NAMES[S.camIdx]+' <span class="kbd">C</span>';
+  elAssistChip.textContent=ASSIST_NAMES[S.assist];
+  const btA=document.getElementById("btnAuto");
+  btA.innerHTML=ASSIST_NAMES[S.assist]+' <span class="kbd">F</span>';
+  btA.classList.toggle("on",S.assist>0);
+  document.getElementById("btnMute").classList.toggle("on",!S.muted);
+
+  const setSeg=(id,attr,val)=>[...document.getElementById(id).children].forEach(b=>b.classList.toggle("act",String(b.dataset[attr])===String(val)));
+  setSeg("segSide","s",S.driveSide);
+  setSeg("segQual","q",S.qual);
+  setSeg("segRange","r",S.drawRad);
+  setSeg("segTone","t",S.tone);
+  setSeg("segFx","f",S.fxLevel);
+  setSeg("segShad","s",S.shadowsOn);
+  setSeg("segTouch","t",S.touchOn?"on":"off");
+  setSeg("segSpace","sp",S.spaceMode);
+  setSeg("segMpMode","m",S.mpMode);
+
+  elTouch.classList.toggle("show",S.touchOn);
+  document.getElementById("rngFov").value=S.baseFov;
+  document.getElementById("rngSteer").value=S.steerSens;
+  document.getElementById("rngD0").value=S.d0;
+  document.getElementById("d0Val").textContent=S.d0;
+  document.getElementById("rngVol").value=S.mpVol;
+  mp.mode=S.mpMode;
+  if(mp.audio){mp.audio.volume=S.mpVol;mp.audio.loop=(mp.mode===3);}
+  elMpMode.textContent=MODE_SHORT[mp.mode];
+  elMpModeLbl.textContent=MODE_NAMES[mp.mode];
+
+  if(!isBoot){
+    if(prevQ!==S.qual)resize();
+    if(prevB!==S.biomeIdx)rebuildTerrainOnly();
+    if(prevW!==S.weatherIdx){for(const cl of cloudChunks.values())delBuf(cl);cloudChunks.clear();}
+    if(prevCar!==S.carIdx||prevPt!==S.paintIdx||prevSide!==S.driveSide){buildVehicleMeshes();if(prevSide!==S.driveSide)resetToRoad();}
+    syncDrawer();
+  }
+}
+
 let lastSavedKm=S.totalM/1000;
 function syncEspInfo(){
   if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
@@ -2089,7 +2245,16 @@ function syncEspInfo(){
       const srvM=d.km*1000;
       if(srvM>S.totalM){S.totalM=srvM;localStorage.setItem("sr_total_m",String(S.totalM));}
       lastSavedKm=S.totalM/1000;
-      document.getElementById("espInfo").textContent=`NodeMCU 12E · Heap ${((d.heap||0)/1024).toFixed(1)}KB · ${d.cpu||160}MHz · Clients ${d.clients||1}`;
+      let cfgObj=d.cfg;
+      if(typeof cfgObj==="string"){try{cfgObj=JSON.parse(cfgObj);}catch(_){cfgObj=null;}}
+      if(cfgObj && typeof cfgObj==="object" && Object.keys(cfgObj).length>0){
+        applyCfg(cfgObj,false);
+      }else if(typeof d.d0==="number"){
+        S.d0=clamp(d.d0|0,10,200);
+        document.getElementById("rngD0").value=S.d0;
+        document.getElementById("d0Val").textContent=S.d0;
+      }
+      document.getElementById("espInfo").textContent=`NodeMCU 12E · Heap ${((d.heap||0)/1024).toFixed(1)}KB · ${d.cpu||160}MHz · Clients ${d.clients||1} · D0 ${S.d0}ms`;
     }
   }).catch(()=>{});
 }
@@ -2114,7 +2279,7 @@ function resize(){
 }
 addEventListener("resize",resize);
 
-const mProj=makeMat4(), mView=makeMat4(), mVP=makeMat4(), mModel=makeMat4(), mIdent=makeMat4();
+const mProj=makeMat4(), mView=makeMat4(), mVP=makeMat4(), mModel=makeMat4(), mIdent=makeMat4(), mW1=makeMat4(), mW2=makeMat4();
 mIdent[0]=mIdent[5]=mIdent[10]=mIdent[15]=1;
 
 function bindWorldVbo(vbo){
@@ -2146,33 +2311,44 @@ function stepPhysics(dt){
   let steerTarget=stIn*S.steerSens;
   car.boosting=boostIn && fwdIn>0 && !brkIn;
   brakingNow=brkIn>0;
+  let autoBrake=0;
 
   // Assist modes: 1 Auto-Steer, 2 Cruise Control, 3 Full Autopilot
   if(S.assist===1 || S.assist===3){
     if(stIn===0){
       const pr=projectToRoad(car.x,car.z);
-      const lookSegs=Math.round(clamp(Math.abs(car.speed)*0.24,5,12));
-      const targetNd=getNode(Math.round(pr.s/DS)+lookSegs);
-      const tx=targetNd.x+targetNd.nx*lo, tz=targetNd.z+targetNd.nz*lo;
-      let angDiff=Math.atan2(tx-car.x,tz-car.z)-car.yaw;
-      while(angDiff>Math.PI)angDiff-=Math.PI*2;
-      while(angDiff<-Math.PI)angDiff+=Math.PI*2;
-      steerTarget=clamp(angDiff*2.6, -1, 1);
+      const roadYaw=Math.atan2(pr.tx,pr.tz);
+      let headingErr=roadYaw-car.yaw;
+      while(headingErr>Math.PI)headingErr-=Math.PI*2;
+      while(headingErr<-Math.PI)headingErr+=Math.PI*2;
+      const cte=pr.signedLat-lo;
+      const dSgn=car.speed>=-0.5?1:-1;
+      const spdRef=Math.max(5.5,Math.abs(car.speed));
+      const aheadCurv=getNode(Math.round(pr.s/DS)+2*dSgn).curv;
+      const stanley=headingErr*1.45 - Math.atan2(2.1*cte,spdRef)*dSgn + (pr.curv*0.5+aheadCurv*0.5)*13.5*dSgn;
+      steerTarget=clamp(stanley, -1, 1);
     }
   }
   if(S.assist===2 && !fwdIn && !revIn && !brkIn){
-    if(car.speed<S.cruiseSpd-0.8)throttle=0.65;
-    else if(car.speed>S.cruiseSpd+1.2){throttle=0;brakingNow=true;}
+    if(car.speed<S.cruiseSpd-0.6)throttle=clamp((S.cruiseSpd-car.speed)*0.25,0.12,0.72);
+    else if(car.speed>S.cruiseSpd+0.7){throttle=0;autoBrake=clamp((car.speed-S.cruiseSpd)/7.0,0.05,0.65);brakingNow=autoBrake>0.12;}
     else throttle=0.14;
   }else if(S.assist===3 && !fwdIn && !revIn && !brkIn){
     const pr=projectToRoad(car.x,car.z);
-    const ahead1=getNode(Math.round(pr.s/DS)+7);
-    const ahead2=getNode(Math.round(pr.s/DS)+15);
-    const maxCurv=Math.max(Math.abs(ahead1.curv),Math.abs(ahead2.curv));
-    const curveLimit=clamp(def.topSpd*(1-maxCurv*22),13.5,def.topSpd*0.92);
-    if(car.speed<curveLimit-0.8)throttle=0.78;
-    else if(car.speed>curveLimit+1.8){throttle=0;brakingNow=true;}
-    else throttle=0.15;
+    const kBase=Math.round(pr.s/DS), dSgn=car.speed>=-0.5?1:-1;
+    const latMax=W.wet>0.5?6.8:8.5;
+    let targetSpd=def.topSpd*0.94;
+    for(let i=1;i<=36;i++){
+      const nd=getNode(kBase+i*dSgn);
+      const vSafe=Math.min(targetSpd, Math.sqrt(latMax/Math.max(Math.abs(nd.curv),0.002)));
+      const vAllow=Math.sqrt(vSafe*vSafe + 12.0*Math.max(0,i*DS-8.0));
+      if(vAllow<targetSpd)targetSpd=vAllow;
+    }
+    const cteAbs=Math.abs(pr.signedLat-lo);
+    if(cteAbs>2.8) targetSpd=Math.min(targetSpd, Math.abs(pr.signedLat)<=ROAD_HW?21.0:12.0);
+    if(car.speed<targetSpd-0.5)throttle=clamp((targetSpd-car.speed)*0.32,0.12,0.85);
+    else if(car.speed>targetSpd+0.6){throttle=0;autoBrake=clamp((car.speed-targetSpd)/9.0,0.04,0.80);brakingNow=autoBrake>0.10;}
+    else throttle=0.10;
   }
 
   if(elDrawer.classList.contains("open")){
@@ -2196,8 +2372,11 @@ function stepPhysics(dt){
   const drag=car.onRoad?(0.045+0.0018*Math.abs(vFwd)):(0.95+0.018*Math.abs(vFwd));
   let acc=0;
 
-  if(brakingNow){
+  if(brkIn>0){
     if(Math.abs(vFwd)>0.5) acc=-Math.sign(vFwd)*32.0;
+    else{vFwd=0; acc=0;}
+  }else if(autoBrake>0){
+    if(Math.abs(vFwd)>0.35) acc=-Math.sign(vFwd)*autoBrake*21.0;
     else{vFwd=0; acc=0;}
   }else if(throttle>0){
     const pull=clamp((maxSpd-vFwd)/7.5,0,1);
@@ -2208,14 +2387,27 @@ function stepPhysics(dt){
     else acc=throttle*12.5;
   }
 
-  // Gravity along slope when grounded (car rolls naturally uphill/downhill when no brakes & no throttle!)
+  // Gravity along slope + in-gear compression hold (gentle slopes hold steady; steeper hills roll naturally)
   const slopeSin=-Math.sin(car.pitch);
-  const gravAcc=(car.grounded && !(brakingNow && Math.abs(vFwd)<=0.6))?(-14.5*slopeSin):0;
+  const brkHold=(brkIn>0 || (autoBrake>0 && Math.abs(vFwd)<=0.4));
+  const gravAcc=(car.grounded && !brkHold)?(-14.5*slopeSin):0;
+  const gearHold=(!throttle && !brkHold && !autoBrake && car.grounded)?(car.onRoad?1.85:2.5):0;
 
-  vFwd+=(acc+gravAcc)*dt;
+  if(gearHold>0 && Math.abs(vFwd)<0.22 && Math.abs(gravAcc)<=gearHold){
+    vFwd=0;
+  }else{
+    let netAcc=acc+gravAcc;
+    if(gearHold>0){
+      if(Math.abs(vFwd)>=0.22) netAcc-=Math.sign(vFwd)*gearHold;
+      else netAcc-=Math.sign(gravAcc)*gearHold;
+    }
+    const nextV=vFwd+netAcc*dt;
+    if(gearHold>0 && Math.abs(gravAcc)<=gearHold && vFwd*nextV<0) vFwd=0;
+    else vFwd=nextV;
+  }
   vFwd-=vFwd*Math.min(0.95,drag*dt);
-  if(brakingNow && Math.abs(vFwd)<=0.55) vFwd=0;
-  if(!throttle && !brakingNow && Math.abs(gravAcc)<0.35 && Math.abs(vFwd)<0.12) vFwd=0;
+  if(brkIn>0 && Math.abs(vFwd)<=0.55) vFwd=0;
+  if(!throttle && !brkIn && !autoBrake && Math.abs(gravAcc)<=gearHold && Math.abs(vFwd)<0.14) vFwd=0;
   vFwd=clamp(vFwd,-15,51.67);
 
   // Speed-dependent steering control & realistic high-speed slip difficulty!
@@ -2230,6 +2422,7 @@ function stepPhysics(dt){
   const wetGrip=W.wet>0.5?0.80:1.0;
   const latGrip=(brakingNow&&spdAbs>12?4.0:(car.onRoad?def.grip:def.grip*0.58))*wetGrip*slipPenalty;
   vLat-=vLat*Math.min(0.96,latGrip*dt);
+  if(!throttle && !brkIn && !autoBrake && Math.abs(vFwd)<0.2 && Math.abs(vLat)<0.12) vLat=0;
 
   const nfx=Math.sin(car.yaw), nfz=Math.cos(car.yaw);
   const nrx=Math.cos(car.yaw), nrz=-Math.sin(car.yaw);
@@ -2246,6 +2439,27 @@ function stepPhysics(dt){
     const outVel=car.vx*postP.nx*sgn+car.vz*postP.nz*sgn;
     if(outVel>0){car.vx-=postP.nx*sgn*outVel*1.1;car.vz-=postP.nz*sgn*outVel*1.1;}
     car.vx*=0.94; car.vz*=0.94;
+    car.speed=car.vx*nfx+car.vz*nfz;
+  }
+  const carR=def.wid*0.48;
+  const cx0=Math.floor(car.x/CHUNK_SZ), cz0=Math.floor(car.z/CHUNK_SZ);
+  for(let dx=-1;dx<=1;dx++){
+    for(let dz=-1;dz<=1;dz++){
+      const ch=terrainChunks.get((cx0+dx)+","+(cz0+dz));
+      if(!ch||!ch.obs)continue;
+      for(let i=0;i<ch.obs.length;i++){
+        const ob=ch.obs[i];
+        const ox=car.x-ob.x, oz=car.z-ob.z, minD=carR+ob.r, d2=ox*ox+oz*oz;
+        if(d2<minD*minD && d2>1e-5){
+          const d=Math.sqrt(d2), nx=ox/d, nz=oz/d;
+          car.x=ob.x+nx*minD; car.z=ob.z+nz*minD;
+          const vn=car.vx*nx+car.vz*nz;
+          if(vn<0){car.vx-=nx*vn*1.25;car.vz-=nz*vn*1.25;}
+          car.vx*=0.68; car.vz*=0.68;
+          car.speed=car.vx*nfx+car.vz*nfz;
+        }
+      }
+    }
   }
 
   // 4-wheel surface contact & slope-following suspension (ZERO downhill bouncing!)
@@ -2493,12 +2707,13 @@ function render(now){
 
     gl.uniform1f(wLoc.uEmissive,0.0); bindWorldVbo(wheelMesh.vbo);
     const wRad=S.carIdx===2?0.42:0.34, wz=def.len*0.32, wx=def.wid*0.48;
-    const crx=Math.cos(car.yaw), srx=Math.sin(car.yaw);
     const wPos=[[-wx,wRad,wz,car.steer],[wx,wRad,wz,car.steer],[-wx,wRad,-wz,0],[wx,wRad,-wz,0]];
+    mat4TRS(mW1,0,0,0,car.yaw,car.pitch,car.roll);
     for(const [lx,ly,lz,st] of wPos){
-      const gx=car.x+lx*crx+lz*srx, gz=car.z-lx*srx+lz*crx;
-      const gy=car.y+ly - lz*Math.sin(car.pitch) + lx*Math.sin(car.roll);
-      mat4TRS(mModel,gx,gy,gz,car.yaw+st,car.wheelRot,car.roll);
+      const wp=carLocalToWorld(lx,ly,lz,car.x,car.y+0.04,car.z,car.yaw,car.pitch,car.roll);
+      mW1[12]=wp[0]; mW1[13]=wp[1]; mW1[14]=wp[2];
+      mat4TRS(mW2,0,0,0,st,car.wheelRot,0);
+      mat4Mul(mModel,mW1,mW2);
       gl.uniformMatrix4fv(wLoc.uModel,false,mModel);
       gl.drawArrays(gl.TRIANGLES,0,wheelMesh.count);
     }
@@ -2518,6 +2733,7 @@ function render(now){
 }
 
 /* ==================== Boot ==================== */
+try{const sc=localStorage.getItem("sr_cfg");if(sc)applyCfg(JSON.parse(sc),true);}catch(_){}
 resize();
 buildVehicleMeshes();
 initWorld(4219);
