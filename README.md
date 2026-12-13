@@ -5,7 +5,7 @@ A self-contained, offline 3D procedural driving game inspired by [slowroads.io](
 ## How to Play
 
 1. Power the NodeMCU 12E via USB.
-2. Connect your phone or computer to **`SlowRoads-ESP8266`** (open Wi-Fi AP).
+2. Connect your phone or computer to **`SlowRoads-ESP8266`** (Wi-Fi password: **`drivingsim54`**).
 3. Open **`http://192.168.4.1/`** in any browser.
 
 ## Physical Switch Wiring (NodeMCU 12E)

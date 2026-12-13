@@ -12,6 +12,7 @@ extern "C" {
 
 namespace {
 const char* AP_SSID = "SlowRoads-ESP8266";
+const char* AP_PASS = "drivingsim54";
 const IPAddress AP_IP(192, 168, 4, 1);
 const IPAddress AP_NETMASK(255, 255, 255, 0);
 const uint8_t DNS_PORT = 53;
@@ -1145,7 +1146,7 @@ void setup() {
   WiFi.setOutputPower(20.5f);
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_NETMASK);
-  bool apOk = WiFi.softAP(AP_SSID, nullptr, 1, 0, 4);
+  bool apOk = WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
 
   dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
   dnsServer.start(DNS_PORT, "*", AP_IP);
@@ -1183,7 +1184,7 @@ void setup() {
 
   lastActivityMs = millis();
 
-  Serial.printf("AP Started: %s (%s)\n", AP_SSID, apOk ? "OK" : "FAIL");
+  Serial.printf("AP Started: %s | WPA2 Pass: %s (%s)\n", AP_SSID, AP_PASS, apOk ? "OK" : "FAIL");
   Serial.print(F("Open in browser: http://"));
   Serial.println(WiFi.softAPIP());
   Serial.printf("Switches: D3=W, D2=A, D1=D | LEDs: D0=%ums pulse, D8=MP3 upload | WS Port: %u\n", d0PulseMs, WS_PORT);
