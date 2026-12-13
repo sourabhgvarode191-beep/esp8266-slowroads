@@ -155,6 +155,8 @@ void pushSseMask(uint8_t mask) {
   }
 }
 
+bool wsSendFrame(WiFiClient& c, uint8_t opcode, const char* data, size_t len);
+
 void handleHwSse() {
   uint32_t now = millis();
   uint8_t cur = readButtonsMask();
@@ -166,6 +168,11 @@ void handleHwSse() {
     stableMask = cur;
     if ((stableMask & ~prevStableMask) != 0) {
       triggerD0Pulse();
+    }
+    char hmsg[8];
+    int hlen = snprintf(hmsg, sizeof(hmsg), "H,%u", stableMask);
+    for (int i = 0; i < 2; i++) {
+      if (mpSlots[i].active) wsSendFrame(mpSlots[i].sock, 0x1, hmsg, hlen);
     }
     markActivity(false);
   }
@@ -258,11 +265,11 @@ void sendWelcomeTo(int idx) {
   out.reserve(220 + savedCfgJson.length());
   char buf[160];
   snprintf(buf, sizeof(buf),
-           "{\"t\":\"welcome\",\"id\":%d,\"role\":\"%s\",\"cnt\":%u,\"peer\":%s,\"peerRole\":\"%s\",\"mp3rev\":%lu,\"cfg\":",
+           "{\"t\":\"welcome\",\"id\":%d,\"role\":\"%s\",\"cnt\":%u,\"peer\":%s,\"peerRole\":\"%s\",\"hw\":%u,\"mp3rev\":%lu,\"cfg\":",
            idx + 1, mpSlots[idx].role.c_str(), activeSlotCount(),
            mpSlots[other].active ? "true" : "false",
            mpSlots[other].active ? mpSlots[other].role.c_str() : "",
-           static_cast<unsigned long>(mp3Rev));
+           stableMask, static_cast<unsigned long>(mp3Rev));
   out += buf;
   out += savedCfgJson;
   out += '}';
@@ -361,6 +368,12 @@ void handleWsPayload(int idx, const char* msg, size_t len) {
     return;
   }
 
+  // Fast-path RTT ping echo: Q,<ms>
+  if (len >= 2 && msg[0] == 'Q' && msg[1] == ',') {
+    wsSendFrame(mpSlots[idx].sock, 0x1, msg, len);
+    return;
+  }
+
   // Tiny keepalive ping from browser
   if (len == 1 && msg[0] == 'P') return;
 
@@ -418,9 +431,9 @@ void acceptWsClient() {
   String reqLine;
   String wsKey;
   uint32_t t0 = millis();
-  while (inc.connected() && (millis() - t0 < 85)) {
+  while (inc.connected() && (millis() - t0 < 25)) {
     if (!inc.available()) {
-      delay(1);
+      yield();
       continue;
     }
     String line = inc.readStringUntil('\n');
@@ -524,10 +537,12 @@ void readWsSlot(int idx) {
     return;
   }
 
-  while (sl.sock.available() && sl.rxLen < sizeof(sl.rx)) {
-    int c = sl.sock.read();
-    if (c < 0) break;
-    sl.rx[sl.rxLen++] = static_cast<uint8_t>(c);
+  int av = sl.sock.available();
+  if (av > 0 && sl.rxLen < sizeof(sl.rx)) {
+    int room = static_cast<int>(sizeof(sl.rx)) - static_cast<int>(sl.rxLen);
+    int toRead = av < room ? av : room;
+    int got = sl.sock.read(sl.rx + sl.rxLen, static_cast<size_t>(toRead));
+    if (got > 0) sl.rxLen += static_cast<uint16_t>(got);
   }
 
   while (sl.rxLen >= 2) {
@@ -1079,6 +1094,8 @@ void setup() {
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
+  WiFi.setPhyMode(WIFI_PHY_MODE_11N);
+  WiFi.setOutputPower(20.5f);
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_NETMASK);
   bool apOk = WiFi.softAP(AP_SSID, nullptr, 1, 0, 4);
@@ -1130,6 +1147,7 @@ void setup() {
 }
 
 void loop() {
+  handleMpWs();
   dnsServer.processNextRequest();
   server.handleClient();
   handleHwSse();

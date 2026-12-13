@@ -48,27 +48,31 @@ function bindTouchBtn(id,prop){
 bindTouchBtn("tLeft","l"); bindTouchBtn("tRight","r");
 bindTouchBtn("tGas","g");  bindTouchBtn("tBrake","b");
 
+function applyHwMask(m){
+  hw.mask=m; hw.w=!!(m&1); hw.a=!!(m&2); hw.d=!!(m&4); hw.live=true;
+  const st=document.getElementById("espState");
+  if(st)st.textContent="ESP Live";
+}
 function connectHwSwitches(){
   if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
-  const applyMask=(m)=>{
-    hw.mask=m; hw.w=!!(m&1); hw.a=!!(m&2); hw.d=!!(m&4); hw.live=true;
-    const st=document.getElementById("espState");
-    if(st)st.textContent="ESP Live";
-  };
   let pollTmr=0;
   const startPoll=()=>{
     if(pollTmr)return;
     pollTmr=setInterval(()=>{
-      fetch("/api/in").then(r=>r.json()).then(d=>{if(d&&typeof d.m==="number")applyMask(d.m);}).catch(()=>{});
-    },60);
+      if(mpNet.wsHw)return;
+      fetch("/api/in").then(r=>r.json()).then(d=>{if(d&&typeof d.m==="number")applyHwMask(d.m);}).catch(()=>{});
+    },80);
   };
-  if(typeof EventSource!=="undefined"){
-    try{
-      const es=new EventSource("http://"+location.hostname+":81/");
-      es.onmessage=e=>{applyMask(parseInt(e.data,10)||0);};
-      es.onerror=()=>{es.close();startPoll();};
-    }catch(_){startPoll();}
-  }else{startPoll();}
+  setTimeout(()=>{
+    if(mpNet.wsHw)return;
+    if(typeof EventSource!=="undefined"){
+      try{
+        const es=new EventSource("http://"+location.hostname+":81/");
+        es.onmessage=e=>{applyHwMask(parseInt(e.data,10)||0);};
+        es.onerror=()=>{es.close();startPoll();};
+      }catch(_){startPoll();}
+    }else{startPoll();}
+  },4200);
 }
 
 /* ==================== UI & Settings Actions ==================== */
@@ -81,6 +85,8 @@ const elSurf=document.getElementById("surfTxt");
 const elBiome=document.getElementById("biomeTxt");
 const elWeather=document.getElementById("weatherTxt");
 const elFps=document.getElementById("fpsTxt");
+const elPing=document.getElementById("pingTxt");
+const elMiniPing=document.getElementById("miniPing");
 const elSeed=document.getElementById("seedChip");
 const elCamChip=document.getElementById("camChip");
 const elAssistChip=document.getElementById("assistChip");
@@ -285,7 +291,7 @@ function spawnNearPeer(){
   car.y=(hFL+hFR+hRL+hRR)*0.25; car.prevGY=car.y;
   car.pitch=-Math.atan2((hFL+hFR)*0.5-(hRL+hRR)*0.5, hl*2);
   car.roll=Math.atan2((hFR+hRR)*0.5-(hFL+hRL)*0.5, hw*2);
-  car.vx=peer.tvx; car.vz=peer.tvz; car.speed=peer.tspd; car.vy=0; car.grounded=true;
+  car.vx=Math.sin(car.yaw)*peer.tspd; car.vz=Math.cos(car.yaw)*peer.tspd; car.speed=peer.tspd; car.vy=0; car.grounded=true;
   cam.x=car.x-nfx*8.5; cam.z=car.z-nfz*8.5; cam.y=car.y+3.2;
 }
 

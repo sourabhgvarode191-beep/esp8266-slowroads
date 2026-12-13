@@ -35,18 +35,49 @@ function angLerp(a,b,t){
 }
 function updatePeer(dt){
   if(!peer.active)return;
-  const lead=clamp((performance.now()-peer.recvAt)*0.001,0,0.09);
-  const sm=clamp(dt*16,0,1);
-  peer.x=lerp(peer.x,peer.tx+peer.tvx*lead,sm);
-  peer.y=lerp(peer.y,peer.ty,sm);
-  peer.z=lerp(peer.z,peer.tz+peer.tvz*lead,sm);
-  peer.vx=lerp(peer.vx,peer.tvx,sm);
-  peer.vz=lerp(peer.vz,peer.tvz,sm);
-  peer.yaw=angLerp(peer.yaw,peer.tyaw,sm);
-  peer.pitch=lerp(peer.pitch,peer.tpitch,sm);
-  peer.roll=lerp(peer.roll,peer.troll,sm);
-  peer.steer=lerp(peer.steer,peer.tsteer,sm);
-  peer.spd=lerp(peer.spd,peer.tspd,sm);
+  const age=clamp((performance.now()-peer.recvAt)*0.001,0,2.5);
+  const effAcc=peer.gacc*Math.exp(-age*2.2);
+  peer.gspd=clamp(peer.gspd+effAcc*dt,-15,51.67);
+
+  // Curve-aware predictive steering during packet gaps/jitter
+  let effYawRate=peer.gyawRate;
+  if(age>0.06 && Math.abs(peer.gspd)>2.2){
+    const pr=projectToRoad(peer.gx,peer.gz);
+    if(pr.dist<ROAD_HW+2.5){
+      let hErr=Math.atan2(pr.tx,pr.tz)-peer.gyaw;
+      while(hErr>Math.PI)hErr-=Math.PI*2;
+      while(hErr<-Math.PI)hErr+=Math.PI*2;
+      const roadRate=peer.gspd*pr.curv + hErr*2.4;
+      const dropBlend=clamp((age-0.06)*3.2,0,0.92);
+      effYawRate=lerp(peer.gyawRate,roadRate,dropBlend);
+    }else if(age>0.25){
+      effYawRate*=Math.exp(-(age-0.25)*3.0);
+    }
+  }
+
+  const gMid=peer.gyaw+effYawRate*dt*0.5;
+  peer.gx+=Math.sin(gMid)*peer.gspd*dt;
+  peer.gz+=Math.cos(gMid)*peer.gspd*dt;
+  peer.gyaw+=effYawRate*dt;
+
+  peer.spd=lerp(peer.spd,peer.gspd,clamp(dt*12,0,1));
+  const rMid=peer.yaw+effYawRate*dt*0.5;
+  peer.x+=Math.sin(rMid)*peer.spd*dt;
+  peer.z+=Math.cos(rMid)*peer.spd*dt;
+  peer.yaw=angLerp(peer.yaw+effYawRate*dt, peer.gyaw, clamp(dt*9.0,0,0.45));
+
+  const errBlend=clamp(dt*8.5,0,0.45);
+  peer.x+=(peer.gx-peer.x)*errBlend;
+  peer.z+=(peer.gz-peer.z)*errBlend;
+  peer.vx=Math.sin(peer.yaw)*peer.spd;
+  peer.vz=Math.cos(peer.yaw)*peer.spd;
+
+  const sSurf=sampleSurface(peer.x,peer.z);
+  const tgtY=(Math.abs(sSurf.y-peer.ty)<1.1)?sSurf.y:peer.ty;
+  peer.y=lerp(peer.y,tgtY,clamp(dt*18,0,1));
+  peer.pitch=lerp(peer.pitch,peer.tpitch,clamp(dt*12,0,1));
+  peer.roll=lerp(peer.roll,peer.troll,clamp(dt*12,0,1));
+  peer.steer=lerp(peer.steer,peer.tsteer,clamp(dt*12,0,1));
   peer.wheelRot+=peer.spd*dt/0.34;
 }
 function stepEffectsAndCam(dt,throttle,spdAbs,vLat,halfW,halfL,nfx,nfz,nrx,nrz,W){
@@ -215,6 +246,7 @@ function stepPhysics(dt){
   }
 
   // Gravity along slope + in-gear compression hold (gentle slopes hold steady; steeper hills roll naturally)
+  const prevVFwd=vFwd;
   const slopeSin=-Math.sin(car.pitch);
   const brkHold=(brkIn>0 || (autoBrake>0 && Math.abs(vFwd)<=0.4));
   const gravAcc=(car.grounded && !brkHold)?(-14.5*slopeSin):0;
@@ -236,6 +268,7 @@ function stepPhysics(dt){
   if(brkIn>0 && Math.abs(vFwd)<=0.55) vFwd=0;
   if(!throttle && !brkIn && !autoBrake && Math.abs(gravAcc)<=gearHold && Math.abs(vFwd)<0.14) vFwd=0;
   vFwd=clamp(vFwd,-15,51.67);
+  car.acc=clamp((vFwd-prevVFwd)/Math.max(dt,0.005),-40,40);
 
   // Speed-dependent steering control & realistic high-speed slip difficulty!
   const spdAbs=Math.abs(vFwd);
@@ -244,6 +277,7 @@ function stepPhysics(dt){
   const spdFactor=clamp(spdAbs/5.5,0,1)*(1/(1+spdAbs*0.012));
   const turnSign=vFwd>=0?1:-1;
   const yawRate=car.steer*def.steer*2.55*spdFactor*turnSign;
+  car.yawRate=yawRate;
   car.yaw+=yawRate*dt;
 
   const wetGrip=W.wet>0.5?0.80:1.0;
@@ -506,7 +540,15 @@ function render(now){
   }
 
   fpsAcc+=dt; fpsCnt++; hudAcc+=dt;
-  if(fpsAcc>=0.35){elFps.textContent=Math.round(fpsCnt/fpsAcc)+" fps";fpsAcc=0;fpsCnt=0;}
+  if(fpsAcc>=0.35){
+    const fps=Math.round(fpsCnt/fpsAcc);
+    elFps.textContent=fps+" fps";
+    if(mpNet.pingMs>=0){
+      elMiniPing.style.display="";
+      elMiniPing.textContent=fps+"fps · "+Math.round(mpNet.pingMs)+"ms";
+    }
+    fpsAcc=0;fpsCnt=0;
+  }
   if(hudAcc>=0.08){
     hudAcc=0;
     elSpd.textContent=Math.abs(Math.round(car.speed*3.6));

@@ -92,24 +92,34 @@ function applySharedCfg(c,isBoot){
 }
 
 /* ==================== WebSocket Multiplayer Client (Port 82) ==================== */
+function updatePingUi(){
+  const txt=mpNet.pingMs>=0?(Math.round(mpNet.pingMs)+" ms"):"-- ms";
+  if(elPing)elPing.textContent=txt;
+  if(elMiniPing){
+    if(mpNet.pingMs>=0){elMiniPing.style.display="";elMiniPing.textContent="Ping "+Math.round(mpNet.pingMs)+"ms";}
+    else elMiniPing.style.display="none";
+  }
+}
+
 function sendCarState(){
   if(!mpNet.ws||mpNet.ws.readyState!==1)return;
-  if(mpNet.role!=="host"&&mpNet.role!=="drive"){
-    const now=performance.now();
-    if(now-mpNet.lastTx>2000){mpNet.lastTx=now;try{mpNet.ws.send("P");}catch(_){}}
-    return;
-  }
   const now=performance.now();
+  if(now-mpNet.lastPingTx>=850){
+    mpNet.lastPingTx=now;
+    try{mpNet.ws.send("Q,"+Math.round(now));}catch(_){}
+  }
+  if(mpNet.role!=="host"&&mpNet.role!=="drive")return;
   if(!mpNet.peerPresent){
     if(now-mpNet.lastTx>2000){mpNet.lastTx=now;try{mpNet.ws.send("P");}catch(_){}}
     return;
   }
-  if(now-mpNet.lastTx<60)return;
+  if(now-mpNet.lastTx<33)return;
   mpNet.lastTx=now;
   const lOn=(S.lightsManual!==null?S.lightsManual:!!(BIOMES[S.biomeIdx].lights||WEATHERS[S.weatherIdx].rain))?1:0;
   const pkt="S,"+car.x.toFixed(2)+","+car.y.toFixed(2)+","+car.z.toFixed(2)+","+car.yaw.toFixed(3)+","+
-    car.vx.toFixed(2)+","+car.vz.toFixed(2)+","+car.pitch.toFixed(3)+","+car.roll.toFixed(3)+","+
-    car.steer.toFixed(3)+","+(brakingNow?1:0)+","+lOn+","+S.carIdx+","+S.paintIdx+","+car.speed.toFixed(2);
+    car.speed.toFixed(2)+","+car.acc.toFixed(2)+","+car.yawRate.toFixed(3)+","+
+    car.pitch.toFixed(3)+","+car.roll.toFixed(3)+","+car.steer.toFixed(3)+","+
+    (brakingNow?1:0)+","+lOn+","+S.carIdx+","+S.paintIdx;
   try{mpNet.ws.send(pkt);}catch(_){}
 }
 
@@ -121,22 +131,50 @@ function connectMpWs(){
   try{
     const ws=new WebSocket("ws://"+location.hostname+":82/?cid="+encodeURIComponent(mpNet.cid));
     mpNet.ws=ws;
+    ws.onopen=()=>{
+      mpNet.wsHw=true;
+      mpNet.lastPingTx=performance.now();
+      try{ws.send("Q,"+Math.round(mpNet.lastPingTx));}catch(_){}
+    };
     ws.onmessage=ev=>{
       const msg=String(ev.data||"");
+      if(msg.startsWith("Q,")){
+        const rtt=clamp(Math.round(performance.now()-(+msg.slice(2)||0)),0,2999);
+        mpNet.pingMs=mpNet.pingMs<0?rtt:lerp(mpNet.pingMs,rtt,0.35);
+        updatePingUi();
+        return;
+      }
+      if(msg.startsWith("H,")){
+        mpNet.wsHw=true;
+        applyHwMask(parseInt(msg.slice(2),10)||0);
+        return;
+      }
       if(msg.startsWith("S,")){
         const p=msg.split(",");
         if(p.length>=15){
           const first=!peer.active||peer.recvAt===0;
           peer.active=true;
           peer.tx=+p[1]; peer.ty=+p[2]; peer.tz=+p[3]; peer.tyaw=+p[4];
-          peer.tvx=+p[5]; peer.tvz=+p[6]; peer.tpitch=+p[7]; peer.troll=+p[8];
-          peer.tsteer=+p[9]; peer.brk=+p[10]|0; peer.lgt=+p[11]|0;
-          const nc=+p[12]|0, npt=+p[13]|0;
-          peer.tspd=+p[14]; peer.recvAt=performance.now();
-          if(first){
-            peer.x=peer.tx; peer.y=peer.ty; peer.z=peer.tz; peer.yaw=peer.tyaw;
-            peer.vx=peer.tvx; peer.vz=peer.tvz; peer.pitch=peer.tpitch; peer.roll=peer.troll;
-            peer.steer=peer.tsteer; peer.spd=peer.tspd;
+          peer.tspd=+p[5]; peer.tacc=+p[6]; peer.tyawRate=+p[7];
+          peer.tpitch=+p[8]; peer.troll=+p[9]; peer.tsteer=+p[10];
+          peer.brk=+p[11]|0; peer.lgt=+p[12]|0;
+          const nc=+p[13]|0, npt=+p[14]|0;
+          peer.recvAt=performance.now();
+
+          // Forward-predict received snapshot by estimated one-way transit latency along curved arc
+          const latSec=clamp((mpNet.pingMs>=0?mpNet.pingMs:40)*0.0008,0.012,0.25);
+          const pSpd=clamp(peer.tspd+peer.tacc*latSec*0.5,-15,51.67);
+          const mYaw=peer.tyaw+peer.tyawRate*latSec*0.5;
+          peer.gx=peer.tx+Math.sin(mYaw)*pSpd*latSec;
+          peer.gz=peer.tz+Math.cos(mYaw)*pSpd*latSec;
+          peer.gy=peer.ty;
+          peer.gyaw=peer.tyaw+peer.tyawRate*latSec;
+          peer.gspd=pSpd; peer.gacc=peer.tacc; peer.gyawRate=peer.tyawRate;
+
+          if(first || Math.hypot(peer.gx-peer.x,peer.gz-peer.z)>28){
+            peer.x=peer.gx; peer.y=peer.gy; peer.z=peer.gz; peer.yaw=peer.gyaw;
+            peer.spd=peer.gspd; peer.vx=Math.sin(peer.yaw)*peer.spd; peer.vz=Math.cos(peer.yaw)*peer.spd;
+            peer.pitch=peer.tpitch; peer.roll=peer.troll; peer.steer=peer.tsteer;
           }
           if(nc!==peer.carIdx||npt!==peer.paintIdx){
             peer.carIdx=nc; peer.paintIdx=npt;
@@ -162,6 +200,7 @@ function connectMpWs(){
       if(d.t==="welcome"){
         mpNet.id=d.id|0; mpNet.role=d.role||"";
         mpNet.peerPresent=!!d.peer; mpNet.peerRole=d.peerRole||"";
+        if(typeof d.hw==="number"){mpNet.wsHw=true;applyHwMask(d.hw);}
         if(d.cfg && typeof d.cfg==="object" && Object.keys(d.cfg).length>0) applySharedCfg(d.cfg,false);
         if(mpNet.id===2 && !mpNet.role){elRoleDlg.classList.add("show");}
         else{elRoleDlg.classList.remove("show");}

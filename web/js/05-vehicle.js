@@ -175,7 +175,7 @@ function spawnDust(x,y,z,vx,vz,sz=0.35,boost=false){
 /* ==================== Car Physics & Camera ==================== */
 const car={
   x:2.1,y:0,z:0,vx:0,vy:0,vz:0,
-  yaw:0,speed:0,steer:0,wheelRot:0,
+  yaw:0,speed:0,acc:0,yawRate:0,steer:0,wheelRot:0,
   pitch:0,roll:0,onRoad:true,isBridge:false,
   grounded:true,s:0,boosting:false,prevGY:0,bumpSusp:0
 };

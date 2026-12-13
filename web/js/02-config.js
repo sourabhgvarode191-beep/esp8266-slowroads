@@ -159,9 +159,9 @@ const S={
 };
 let CID="";
 try{CID=sessionStorage.getItem("sr_cid")||"";if(!CID){CID=Math.random().toString(36).slice(2,10);sessionStorage.setItem("sr_cid",CID);}}catch(_){CID=Math.random().toString(36).slice(2,10);}
-const mpNet={ws:null,cid:CID,id:0,role:"",peerPresent:false,peerRole:"",rejected:false,lastTx:0,musSeq:0,pendingSpawn:false};
+const mpNet={ws:null,cid:CID,id:0,role:"",peerPresent:false,peerRole:"",rejected:false,lastTx:0,lastPingTx:0,pingMs:-1,wsHw:false,musSeq:0,pendingSpawn:false};
 const peer={active:false,carIdx:0,paintIdx:0,x:0,y:0,z:0,yaw:0,vx:0,vz:0,pitch:0,roll:0,steer:0,brk:0,lgt:0,spd:0,wheelRot:0,
-  tx:0,ty:0,tz:0,tyaw:0,tvx:0,tvz:0,tpitch:0,troll:0,tsteer:0,tspd:0,recvAt:0};
+  tx:0,ty:0,tz:0,tyaw:0,tspd:0,tacc:0,tyawRate:0,tpitch:0,troll:0,tsteer:0,gx:0,gy:0,gz:0,gyaw:0,gspd:0,gacc:0,gyawRate:0,recvAt:0};
 const isPassenger=()=>mpNet.id===2 && mpNet.role==="pass";
 const isDualDrive=()=>mpNet.peerPresent && (mpNet.role==="host"||mpNet.role==="drive") && (mpNet.peerRole==="host"||mpNet.peerRole==="drive");
 const isPassSyncMusic=()=>mpNet.peerPresent && (mpNet.role==="pass" || mpNet.peerRole==="pass");

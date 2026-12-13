@@ -118,24 +118,58 @@ function trackUrl(tr){
   const hit=mp.cache.get(tr.id);
   return (hit && hit.size===tr.size)?hit.url:"/api/mp3/play?id="+tr.id;
 }
+function openMpDb(){
+  if(typeof indexedDB==="undefined")return Promise.resolve(null);
+  return new Promise(res=>{
+    try{
+      const req=indexedDB.open("sr_mp3_cache",1);
+      req.onupgradeneeded=()=>{try{req.result.createObjectStore("tracks");}catch(_){}};
+      req.onsuccess=()=>res(req.result);
+      req.onerror=()=>res(null);
+    }catch(_){res(null);}
+  });
+}
+function idbGet(db,key){
+  if(!db)return Promise.resolve(null);
+  return new Promise(res=>{
+    try{
+      const r=db.transaction("tracks","readonly").objectStore("tracks").get(key);
+      r.onsuccess=()=>res(r.result||null); r.onerror=()=>res(null);
+    }catch(_){res(null);}
+  });
+}
+function idbPut(db,key,blob){
+  if(!db)return;
+  try{db.transaction("tracks","readwrite").objectStore("tracks").put(blob,key);}catch(_){}
+}
 async function precacheMp3s(){
   if(mp.caching||mp.uploading||typeof location==="undefined"||!location.protocol.startsWith("http")||typeof URL==="undefined"||!URL.createObjectURL)return;
   mp.caching=true;
   try{
+    const db=await openMpDb();
     for(let i=0;i<mp.tracks.length;i++){
       if(mp.uploading)break;
       const tr=mp.tracks[i];
       const hit=mp.cache.get(tr.id);
       if(hit && hit.size===tr.size)continue;
-      try{
-        const res=await fetch("/api/mp3/play?id="+tr.id);
-        if(!res.ok)continue;
-        const blob=await res.blob();
+      const key=tr.id+"_"+tr.size;
+      let blob=await idbGet(db,key);
+      if(!blob){
+        if(mpNet.peerPresent)await new Promise(r=>setTimeout(r,140));
         if(mp.uploading)break;
+        try{
+          const res=await fetch("/api/mp3/play?id="+tr.id);
+          if(!res.ok)continue;
+          blob=await res.blob();
+          if(mp.uploading)break;
+          idbPut(db,key,blob);
+        }catch(_){break;}
+      }
+      if(blob){
         if(hit)try{URL.revokeObjectURL(hit.url);}catch(_){}
         mp.cache.set(tr.id,{url:URL.createObjectURL(blob),size:tr.size});
         if(elDrawer.classList.contains("open"))renderTrackList();
-      }catch(_){break;}
+      }
     }
   }finally{mp.caching=false;}
 }
