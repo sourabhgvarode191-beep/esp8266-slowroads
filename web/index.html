@@ -67,7 +67,8 @@ input[type=range]{width:120px;accent-color:var(--acc)}
 .trk.cur{background:rgba(247,185,85,0.20);border-color:var(--acc);color:#fff}
 .trk-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .trk-sz{color:var(--mut);font-size:10px}
-.trk-del{appearance:none;border:none;background:rgba(255,90,90,0.22);color:#ffb2b2;border-radius:6px;padding:2px 6px;font-size:10px;cursor:pointer}
+.trk-del{appearance:none;border:none;background:rgba(255,90,90,0.24);color:#ffb8b8;border-radius:6px;padding:4px 8px;min-width:24px;font-size:11px;font-weight:700;cursor:pointer;flex-shrink:0}
+.trk-del:hover{background:rgba(255,90,90,0.45);color:#fff}
 
 .hw-box{border-top:1px solid var(--bd);padding-top:8px;display:flex;flex-direction:column;gap:6px;font-size:11px;color:var(--mut)}
 .pins{display:flex;gap:5px;flex-wrap:wrap}
@@ -109,11 +110,12 @@ input[type=range]{width:120px;accent-color:var(--acc)}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 
 /* Glassmorphic Confirmation Dialog for Deleting MP3s */
-.conf-bg{position:fixed;inset:0;background:rgba(8,10,16,0.48);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;z-index:50}
-.conf-bg.open{display:flex}
-.conf-box{width:min(320px,calc(100vw - 32px));background:rgba(18,22,32,0.86);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.22);border-radius:18px;padding:16px;box-shadow:0 16px 40px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:12px;font-size:13px}
+.conf-bg{position:fixed;inset:0;background:rgba(8,10,16,0.52);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;z-index:50}
+.conf-bg.open,.conf-bg.show{display:flex}
+.conf-box{width:min(320px,calc(100vw - 32px));background:rgba(18,22,32,0.88);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.22);border-radius:18px;padding:16px;box-shadow:0 16px 40px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:12px;font-size:13px}
 .conf-acts{display:flex;justify-content:flex-end;gap:8px}
 .btn.danger{background:rgba(255,82,82,0.28);border-color:rgba(255,110,110,0.65);color:#ffd2d2}
+html:fullscreen,body:fullscreen{width:100vw;height:100vh}
 
 /* Touch controls (OFF by default) */
 .touch-ui{position:fixed;inset:0;pointer-events:none;display:none;z-index:14}
@@ -191,6 +193,7 @@ input[type=range]{width:120px;accent-color:var(--acc)}
           <span><span class="kbd">C</span> View</span>
           <span><span class="kbd">F</span> Assist</span>
           <span><span class="kbd">P</span> Music</span>
+          <span><span class="kbd">G</span> Full</span>
           <span><span class="kbd">5</span> UI</span>
         </div>
       </div>
@@ -205,6 +208,7 @@ input[type=range]{width:120px;accent-color:var(--acc)}
       <button class="btn" id="btnLights">Lights <span class="kbd">L</span></button>
       <button class="btn" id="btnMute">Sound <span class="kbd">M</span></button>
       <button class="btn" id="btnMusic">♪ Music <span class="kbd">P</span></button>
+      <button class="btn" id="btnFs">⛶ Full <span class="kbd">G</span></button>
       <button class="btn" id="btnReset">Road <span class="kbd">R</span></button>
       <button class="btn" id="btnNew">Seed <span class="kbd">N</span></button>
       <button class="btn" id="btnSet">⚙ Settings</button>
@@ -274,6 +278,7 @@ input[type=range]{width:120px;accent-color:var(--acc)}
   </div>
   <div class="row"><span>FOV</span><input type="range" id="rngFov" min="50" max="84" step="1" value="60"></div>
   <div class="row"><span>Steer Sens</span><input type="range" id="rngSteer" min="0.6" max="1.6" step="0.05" value="1.0"></div>
+  <div class="row"><span>Display</span><button class="btn" id="btnSetFs" style="padding:4px 10px">⛶ Fullscreen (G)</button></div>
 
   <div class="sec-lbl">MP3 Player &amp; ESP Flash Storage (3 MB)</div>
   <div class="stor-wrap">
@@ -550,6 +555,7 @@ const MODE_NAMES=["One & Stop","In Row","Loop All","Loop 1"];
 const MODE_SHORT=["1x","Row","Loop","1-Lp"];
 
 /* ==================== Global State ==================== */
+const isAndroid=typeof navigator!=="undefined"&&!!(/Android/i.test(navigator.userAgent||"")||(navigator.userAgentData&&navigator.userAgentData.platform==="Android"));
 const canvas=document.getElementById("gl");
 const gl=canvas.getContext("webgl",{antialias:true,alpha:false,powerPreference:"high-performance"});
 if(!gl){document.body.innerHTML="<h2 style='padding:24px;color:#fff'>WebGL is required to play Slow Roads.</h2>";return;}
@@ -573,7 +579,7 @@ const S={
   shadowsOn:1,
   baseFov:60,
   steerSens:1.0,
-  touchOn:false,
+  touchOn:isAndroid,
   spaceMode:"auto",
   d0:50,
   mpMode:0,
@@ -1315,7 +1321,7 @@ function buildTerrainChunk(cx,cz){
 function buildRoadChunk(rcIdx){
   const B=BIOMES[S.biomeIdx];
   const kStart=rcIdx*ROAD_CHUNK_SEGS, kEnd=kStart+ROAD_CHUNK_SEGS;
-  const mb=new MeshBuf(ROAD_CHUNK_SEGS*56);
+  const mb=new MeshBuf(ROAD_CHUNK_SEGS*64);
   const pt=(nd,lat,yOff)=>[nd.x+nd.nx*lat, nd.y+nd.bank*clamp(lat,-ROAD_HW,ROAD_HW)+yOff, nd.z+nd.nz*lat];
 
   for(let k=kStart;k<kEnd;k++){
@@ -1327,11 +1333,11 @@ function buildRoadChunk(rcIdx){
 
     const strips=[
       [-SHLD_HW,-ROAD_HW,-0.18,0.0,B.shld],
-      [-ROAD_HW,-4.22,0.015,0.015,edgeCol],
+      [-ROAD_HW,-4.22,0.025,0.025,edgeCol],
       [-4.22,-0.14,0.0,0.0,B.road],
-      [-0.14, 0.14,0.012,0.012,midCol],
+      [-0.14, 0.14,0.024,0.024,midCol],
       [ 0.14, 4.22,0.0,0.0,B.road],
-      [ 4.22,ROAD_HW,0.015,0.015,edgeCol],
+      [ 4.22,ROAD_HW,0.025,0.025,edgeCol],
       [ ROAD_HW,SHLD_HW,0.0,-0.18,B.shld]
     ];
     for(let s=0;s<strips.length;s++){
@@ -1343,11 +1349,10 @@ function buildRoadChunk(rcIdx){
 
     // Raised Speed Bumpers on Zone 3 approaches
     if(a.hasBumper){
-      const b0=pt(a,-4.2,0.01), b1=pt(a,4.2,0.01);
-      const mx=(b0[0]+b1[0])*0.5 + a.tx*1.6, mz=(b0[2]+b1[2])*0.5 + a.tz*1.6;
-      const my=(b0[1]+b1[1])*0.5 + 0.14;
+      const b0=pt(a,-4.2,0.025), b1=pt(a,4.2,0.025);
+      const my=(b0[1]+b1[1])*0.5 + 0.15;
       for(let s=-3;s<=3;s++){
-        const pL=pt(a,s*1.1-0.5,0.01), pR=pt(a,s*1.1+0.5,0.01);
+        const pL=pt(a,s*1.1-0.5,0.025), pR=pt(a,s*1.1+0.5,0.025);
         const col=(s&1)?[0.96,0.76,0.16]:[0.14,0.15,0.18];
         mb.quad(pL[0],pL[1],pL[2], pR[0],pR[1],pR[2], pR[0]+a.tx*0.9,my,pR[2]+a.tz*0.9, pL[0]+a.tx*0.9,my,pL[2]+a.tz*0.9, ...col);
         mb.quad(pL[0]+a.tx*0.9,my,pL[2]+a.tz*0.9, pR[0]+a.tx*0.9,my,pR[2]+a.tz*0.9, pR[0]+a.tx*1.8,pR[1],pR[2]+a.tz*1.8, pL[0]+a.tx*1.8,pL[1],pL[2]+a.tz*1.8, ...col);
@@ -1379,15 +1384,39 @@ function buildRoadChunk(rcIdx){
       mb.quad(...oL0,...oL1,...eL1,...eL0,B.shld[0]*0.82,B.shld[1]*0.82,B.shld[2]*0.82);
       mb.quad(...eR0,...eR1,...oR1,...oR0,B.shld[0]*0.82,B.shld[1]*0.82,B.shld[2]*0.82);
 
-      // Curve Warning Chevrons oriented perpendicular to the road along the outer turn
-      if(sharp && ((k%3)+3)%3===0){
+      // Solid 3D double-sided curve warning chevron signboards (non-overlapping layers -> zero z-fighting)
+      if(sharp && ((k%4)+4)%4===0){
         const outSide=-Math.sign(a.curv);
-        const cp=pt(a,outSide*5.6,0.95);
-        mb.taperCyl(cp[0],cp[1]-0.95,cp[2],0.06,0.05,1.45,5,0.46,0.48,0.52);
-        const sx=a.nx*0.42, sz=a.nz*0.42, sy=cp[1]+0.45;
-        mb.quad(cp[0]-sx,sy-0.30,cp[2]-sz, cp[0]+sx,sy-0.30,cp[2]+sz, cp[0]+sx,sy+0.30,cp[2]+sz, cp[0]-sx,sy+0.30,cp[2]-sz, 0.96,0.78,0.14);
-        const ix=a.nx*0.20, iz=a.nz*0.20, dir=-Math.sign(a.curv)*0.16;
-        mb.tri(cp[0]-ix*0.6-a.tx*0.03,sy-0.18,cp[2]-iz*0.6-a.tz*0.03, cp[0]+ix*0.6-a.tx*0.03,sy-0.18,cp[2]+iz*0.6-a.tz*0.03, cp[0]+a.nx*dir-a.tx*0.03,sy+0.18,cp[2]+a.nz*dir-a.tz*0.03, 0.12,0.12,0.14);
+        const cp=pt(a,outSide*5.65,0);
+        mb.taperCyl(cp[0],cp[1]-0.85,cp[2],0.06,0.05,2.05,5,0.48,0.50,0.54);
+        const sx0=cp[0], sy0=cp[1]+1.48, sz0=cp[2];
+        const sg=(u,v,w)=>[sx0+a.nx*u+a.tx*w, sy0+v, sz0+a.nz*u+a.tz*w];
+        const sBox=(u0,u1,v0,v1,w0,w1,r,g,b)=>{
+          const p=[sg(u0,v0,w0),sg(u1,v0,w0),sg(u1,v1,w0),sg(u0,v1,w0),
+                   sg(u0,v0,w1),sg(u1,v0,w1),sg(u1,v1,w1),sg(u0,v1,w1)];
+          mb.quad(...p[0],...p[1],...p[2],...p[3],r,g,b);
+          mb.quad(...p[5],...p[4],...p[7],...p[6],r*0.92,g*0.92,b*0.92);
+          mb.quad(...p[4],...p[0],...p[3],...p[7],r*0.86,g*0.86,b*0.86);
+          mb.quad(...p[1],...p[5],...p[6],...p[2],r*0.86,g*0.86,b*0.86);
+          mb.quad(...p[3],...p[2],...p[6],...p[7],r*1.04,g*1.04,b*1.04);
+          mb.quad(...p[4],...p[5],...p[1],...p[0],r*0.76,g*0.76,b*0.76);
+        };
+        sBox(-0.54,0.54,-0.37,0.37,-0.03, 0.03,0.12,0.13,0.16);
+        sBox(-0.46,0.46,-0.30,0.30,-0.08,-0.03,0.98,0.80,0.14);
+        sBox(-0.46,0.46,-0.30,0.30, 0.03, 0.08,0.98,0.80,0.14);
+        const sgn=Math.sign(a.curv);
+        const chvFace=(wF,wB)=>{
+          const arm=(uA,vA,uB,vB,uC,vC,uD,vD)=>{
+            const F=[sg(uA,vA,wF),sg(uB,vB,wF),sg(uC,vC,wF),sg(uD,vD,wF)];
+            const B=[sg(uA,vA,wB),sg(uB,vB,wB),sg(uC,vC,wB),sg(uD,vD,wB)];
+            mb.quad(...F[0],...F[1],...F[2],...F[3],0.09,0.10,0.12);
+            for(let e=0;e<4;e++){const ne=(e+1)&3;mb.quad(...B[e],...B[ne],...F[ne],...F[e],0.07,0.08,0.10);}
+          };
+          arm(-sgn*0.28, 0.22, -sgn*0.10, 0.22,  sgn*0.22, 0.0,   sgn*0.04, 0.0);
+          arm( sgn*0.04, 0.0,   sgn*0.22, 0.0,  -sgn*0.10,-0.22, -sgn*0.28,-0.22);
+        };
+        chvFace(-0.13,-0.08);
+        chvFace( 0.13, 0.08);
       }else if(((k%8)+8)%8===0){
         for(const side of [-1,1]){
           const bp=pt(a,side*5.25,0.35);
@@ -1773,7 +1802,11 @@ function setMpMode(m){
 function deleteTrack(id,name){
   if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
   confirmDel(`Are you sure you want to delete "${name||"this audio file"}"?`,()=>{
-    fetch("/api/mp3/delete?id="+id,{method:"POST"}).then(()=>fetchMp3List()).catch(()=>{});
+    if(mp.idx>=0 && mp.tracks[mp.idx] && mp.tracks[mp.idx].id===id){
+      if(mp.audio){mp.audio.pause();mp.audio.src="";}
+      mp.idx=-1; elMpTitle.textContent="No Track Loaded";
+    }
+    fetch("/api/mp3/delete?id="+id,{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"id="+id}).then(()=>fetchMp3List()).catch(()=>{});
   });
 }
 if(mp.audio){
@@ -1891,6 +1924,7 @@ addEventListener("keydown",e=>{
   else if(k==="KeyM")toggleMute();
   else if(k==="KeyR"){resetToRoad();toast("Returned to road");}
   else if(k==="KeyN")newWorld();
+  else if(k==="KeyG")toggleFs();
   else if(k==="KeyH")toggleMiniBar();
   if(!S.muted&&!aud.ctx)initAudio();
 });
@@ -2091,7 +2125,36 @@ function syncDrawer(){
   const lOn=S.lightsManual!==null?S.lightsManual:!!BIOMES[S.biomeIdx].lights;
   document.getElementById("btnLights").classList.toggle("on",lOn);
   elMiniMeta.textContent=BIOMES[S.biomeIdx].name+" · "+WEATHERS[S.weatherIdx].name;
+  elTouch.classList.toggle("show",S.touchOn);
+  [...document.getElementById("segTouch").children].forEach(b=>b.classList.toggle("act",b.dataset.t===(S.touchOn?"on":"off")));
 }
+
+function isFsActive(){
+  return !!(document.fullscreenElement||document.webkitFullscreenElement||document.mozFullScreenElement||document.msFullscreenElement);
+}
+function syncFsUi(){
+  const on=isFsActive();
+  const b1=document.getElementById("btnFs"), b2=document.getElementById("btnSetFs");
+  if(b1){b1.classList.toggle("on",on);b1.innerHTML=(on?"⛶ Exit ":"⛶ Full ")+'<span class="kbd">G</span>';}
+  if(b2){b2.classList.toggle("on",on);b2.textContent=on?"⛶ Exit Fullscreen":"⛶ Fullscreen (G)";}
+}
+function toggleFs(){
+  const el=document.documentElement;
+  if(!isFsActive()){
+    const req=el&&(el.requestFullscreen||el.webkitRequestFullscreen||el.mozRequestFullScreen||el.msRequestFullscreen);
+    if(req){
+      try{
+        const p=req.call(el,{navigationUI:"hide"});
+        if(p&&p.catch)p.catch(()=>{const p2=req.call(el);if(p2&&p2.catch)p2.catch(()=>toast("Fullscreen blocked"));});
+      }catch(_){try{req.call(el);}catch(__){toast("Fullscreen blocked");}}
+    }else toast("Fullscreen unsupported");
+  }else{
+    const ex=document.exitFullscreen||document.webkitExitFullscreen||document.mozCancelFullScreen||document.msExitFullscreen;
+    if(ex)try{ex.call(document);}catch(_){}
+  }
+}
+addEventListener("fullscreenchange",()=>{syncFsUi();resize();});
+addEventListener("webkitfullscreenchange",()=>{syncFsUi();resize();});
 
 document.getElementById("btnBiome").onclick=cycleBiome;
 document.getElementById("btnWeather").onclick=()=>setWeather(S.weatherIdx+1);
@@ -2101,6 +2164,8 @@ document.getElementById("btnAuto").onclick=toggleAssist;
 document.getElementById("btnLights").onclick=toggleLights;
 document.getElementById("btnMute").onclick=toggleMute;
 document.getElementById("btnMusic").onclick=toggleMpPopup;
+document.getElementById("btnFs").onclick=toggleFs;
+document.getElementById("btnSetFs").onclick=toggleFs;
 document.getElementById("btnReset").onclick=()=>{resetToRoad();toast("Returned to road");};
 document.getElementById("btnNew").onclick=newWorld;
 document.getElementById("btnSet").onclick=()=>{elDrawer.classList.toggle("open");if(elDrawer.classList.contains("open"))fetchMp3List();};
@@ -2146,6 +2211,7 @@ document.getElementById("rngD0").oninput=e=>{
 document.getElementById("segTouch").onclick=e=>{
   const t=e.target.dataset.t; if(!t)return;
   S.touchOn=(t==="on");
+  try{localStorage.setItem("sr_touch_manual",t);}catch(_){}
   [...e.currentTarget.children].forEach(b=>b.classList.toggle("act",b.dataset.t===t));
   elTouch.classList.toggle("show",S.touchOn);
   saveCfg();
@@ -2189,7 +2255,9 @@ function applyCfg(c,isBoot){
   if(typeof c.shadowsOn==="number") S.shadowsOn=c.shadowsOn?1:0;
   if(typeof c.baseFov==="number") S.baseFov=clamp(c.baseFov,50,84);
   if(typeof c.steerSens==="number") S.steerSens=clamp(c.steerSens,0.6,1.6);
-  if(typeof c.touchOn==="boolean") S.touchOn=c.touchOn;
+  let touchManual=null;
+  try{touchManual=localStorage.getItem("sr_touch_manual");}catch(_){}
+  if(typeof c.touchOn==="boolean" && (!isAndroid||touchManual)) S.touchOn=c.touchOn;
   if(c.spaceMode==="auto"||c.spaceMode==="music"||c.spaceMode==="brake") S.spaceMode=c.spaceMode;
   if(typeof c.d0==="number") S.d0=clamp(c.d0|0,10,200);
   if(typeof c.mpMode==="number") S.mpMode=clamp(c.mpMode|0,0,3);
@@ -2583,7 +2651,7 @@ function render(now){
   const baseFov=S.camIdx===1?Math.min(S.baseFov,74):S.baseFov;
   const fov=baseFov+spdRatio*(car.boosting?12:7);
   const fovRad=fov*Math.PI/180;
-  mat4Persp(mProj,fovRad,asp,0.08,1450);
+  mat4Persp(mProj,fovRad,asp,0.24,1300);
 
   let upX=0, upY=1, upZ=0;
   if(S.camIdx===1){
@@ -2738,6 +2806,7 @@ resize();
 buildVehicleMeshes();
 initWorld(4219);
 syncDrawer();
+syncFsUi();
 syncEspInfo();
 fetchMp3List();
 connectHwSwitches();
