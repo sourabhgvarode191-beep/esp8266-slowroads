@@ -20,7 +20,7 @@ const uint16_t WS_PORT = 82;
 const uint32_t SAVE_MAGIC = 0x53523832UL; // "SR82"
 const uint32_t IDLE_DROP_MS = 180000UL;   // 3 minutes untouched -> 80 MHz (single-client only)
 const uint32_t RENDER_DROP_MS = 8000UL;   // Drop to 80 MHz after page render settles (single-client only)
-const uint32_t MP_TIMEOUT_MS = 14000UL;   // Free stale WS slot if silent > 14s
+const uint32_t MP_TIMEOUT_MS = 4500UL;    // Free stale WS slot if silent > 4.5s (heartbeat is <= 2s)
 
 // Physical switches (active LOW via INPUT_PULLUP -> GND)
 const uint8_t PIN_W = D3; // GPIO0
@@ -41,6 +41,7 @@ struct MpSlot {
   String cid;
   String role; // "host" (slot 0), "drive" or "pass" (slot 1), "" while choosing
   bool active;
+  uint8_t txFails;
   uint32_t lastSeenMs;
   uint8_t rx[560];
   uint16_t rxLen;
@@ -55,6 +56,7 @@ MpSlot mpSlots[2];
 
 SaveData savedState = {SAVE_MAGIC, 0.0f};
 float lastCommittedKm = 0.0f;
+bool dirtyKmSave = false;
 uint32_t lastLedMs = 0;
 uint32_t ledOffMs = 0;
 bool ledPulseOn = false;
@@ -144,18 +146,29 @@ uint8_t readButtonsMask() {
 }
 
 void pushSseMask(uint8_t mask) {
-  char msg[20];
-  int len = snprintf(msg, sizeof(msg), "data: %u\n\n", mask);
+  bool any = false;
   for (int i = 0; i < 2; i++) {
     if (sseClients[i] && sseClients[i].connected()) {
-      sseClients[i].write(reinterpret_cast<const uint8_t*>(msg), len);
+      any = true;
     } else if (sseClients[i]) {
       sseClients[i].stop();
     }
   }
+  if (!any) return;
+  char msg[20];
+  int len = snprintf(msg, sizeof(msg), "data: %u\n\n", mask);
+  for (int i = 0; i < 2; i++) {
+    if (sseClients[i] && sseClients[i].connected()) {
+      if (sseClients[i].availableForWrite() >= len) {
+        sseClients[i].write(reinterpret_cast<const uint8_t*>(msg), len);
+      } else {
+        sseClients[i].stop();
+      }
+    }
+  }
 }
 
-bool wsSendFrame(WiFiClient& c, uint8_t opcode, const char* data, size_t len);
+bool wsSendFrame(WiFiClient& c, uint8_t opcode, const char* data, size_t len, bool nonBlocking = false);
 
 void handleHwSse() {
   uint32_t now = millis();
@@ -172,7 +185,7 @@ void handleHwSse() {
     char hmsg[8];
     int hlen = snprintf(hmsg, sizeof(hmsg), "H,%u", stableMask);
     for (int i = 0; i < 2; i++) {
-      if (mpSlots[i].active) wsSendFrame(mpSlots[i].sock, 0x1, hmsg, hlen);
+      if (mpSlots[i].active) wsSendFrame(mpSlots[i].sock, 0x1, hmsg, hlen, true);
     }
     markActivity(false);
   }
@@ -212,7 +225,7 @@ void handleHwSse() {
     sseClients[slot] = incoming;
   }
 
-  if (stableMask != lastPushedMask || (now - lastSseBeatMs) >= 350) {
+  if (stableMask != lastPushedMask || (now - lastSseBeatMs) >= 1500) {
     lastPushedMask = stableMask;
     lastSseBeatMs = now;
     pushSseMask(stableMask);
@@ -235,7 +248,7 @@ void b64Enc20(const uint8_t in[20], char out[32]) {
   out[o] = '\0';
 }
 
-bool wsSendFrame(WiFiClient& c, uint8_t opcode, const char* data, size_t len) {
+bool wsSendFrame(WiFiClient& c, uint8_t opcode, const char* data, size_t len, bool nonBlocking) {
   if (!c || !c.connected() || len > 560) return false;
   uint8_t pkt[564];
   size_t hLen = 2;
@@ -248,14 +261,15 @@ bool wsSendFrame(WiFiClient& c, uint8_t opcode, const char* data, size_t len) {
     pkt[3] = static_cast<uint8_t>(len & 0xFF);
     hLen = 4;
   }
-  if (len > 0) memcpy(pkt + hLen, data, len);
   size_t tot = hLen + len;
+  if (nonBlocking && c.availableForWrite() < static_cast<int>(tot)) return false;
+  if (len > 0) memcpy(pkt + hLen, data, len);
   size_t w = c.write(pkt, tot);
   return w == tot;
 }
 
 bool wsSendStr(WiFiClient& c, const String& s) {
-  return wsSendFrame(c, 0x1, s.c_str(), s.length());
+  return wsSendFrame(c, 0x1, s.c_str(), s.length(), false);
 }
 
 void sendWelcomeTo(int idx) {
@@ -299,11 +313,21 @@ void broadcastMp3Sync() {
   }
 }
 
+void flushDeferredKm(bool force = false) {
+  if (!dirtyKmSave) return;
+  if (!force && activeSlotCount() >= 2 && fabsf(savedState.totalKm - lastCommittedKm) < 5.0f) return;
+  lastCommittedKm = savedState.totalKm;
+  dirtyKmSave = false;
+  EEPROM.put(0, savedState);
+  EEPROM.commit();
+}
+
 void dropSlot(int idx) {
   if (mpSlots[idx].sock) mpSlots[idx].sock.stop();
   mpSlots[idx].active = false;
   mpSlots[idx].cid = "";
   mpSlots[idx].role = "";
+  mpSlots[idx].txFails = 0;
   mpSlots[idx].rxLen = 0;
 
   if (idx == 0 && mpSlots[1].active) {
@@ -312,6 +336,7 @@ void dropSlot(int idx) {
     mpSlots[0].cid = mpSlots[1].cid;
     mpSlots[0].role = "host";
     mpSlots[0].active = true;
+    mpSlots[0].txFails = mpSlots[1].txFails;
     mpSlots[0].lastSeenMs = mpSlots[1].lastSeenMs;
     mpSlots[0].rxLen = mpSlots[1].rxLen;
     if (mpSlots[1].rxLen > 0) memcpy(mpSlots[0].rx, mpSlots[1].rx, mpSlots[1].rxLen);
@@ -319,11 +344,13 @@ void dropSlot(int idx) {
     mpSlots[1].active = false;
     mpSlots[1].cid = "";
     mpSlots[1].role = "";
+    mpSlots[1].txFails = 0;
     mpSlots[1].rxLen = 0;
     sendWelcomeTo(0);
   } else if (mpSlots[1 - idx].active) {
     sendPeerState(1 - idx);
   }
+  flushDeferredKm(false);
 }
 
 void parseD0FromCfg(const String& cfg) {
@@ -336,6 +363,7 @@ void parseD0FromCfg(const String& cfg) {
 
 void persistSharedCfg(const String& cfg) {
   if (!cfg.startsWith("{") || !cfg.endsWith("}") || cfg.length() >= 500) return;
+  if (cfg == savedCfgJson) return;
   savedCfgJson = cfg;
   parseD0FromCfg(savedCfgJson);
   File cf = LittleFS.open("/cfg.txt", "w");
@@ -356,14 +384,26 @@ String extractJsonField(const String& json, const char* key) {
 }
 
 void handleWsPayload(int idx, const char* msg, size_t len) {
-  mpSlots[idx].lastSeenMs = millis();
+  uint32_t now = millis();
+  mpSlots[idx].lastSeenMs = now;
+  mpSlots[idx].txFails = 0;
   if (len == 0) return;
 
-  // Fast-path telemetry packet: S,<x>,<y>,<z>,...
+  // Fast-path non-blocking telemetry relay: S,<x>,<y>,<z>,...
   if (len >= 2 && msg[0] == 'S' && msg[1] == ',') {
     int other = 1 - idx;
     if (mpSlots[other].active && mpSlots[other].role != "") {
-      wsSendFrame(mpSlots[other].sock, 0x1, msg, len);
+      if (!wsSendFrame(mpSlots[other].sock, 0x1, msg, len, true)) {
+        if (mpSlots[other].txFails < 255) mpSlots[other].txFails++;
+        if (!mpSlots[other].sock.connected() ||
+            (mpSlots[other].txFails >= 8 && (now - mpSlots[other].lastSeenMs > 2200)) ||
+            mpSlots[other].txFails >= 24) {
+          Serial.printf("MP P%d TX stalled, dropping\n", other + 1);
+          dropSlot(other);
+        }
+      } else {
+        mpSlots[other].txFails = 0;
+      }
     }
     return;
   }
@@ -518,6 +558,7 @@ void acceptWsClient() {
   mpSlots[target].cid = cid.length() ? cid : String(millis());
   if (!isReconnect) mpSlots[target].role = (target == 0) ? "host" : "";
   mpSlots[target].active = true;
+  mpSlots[target].txFails = 0;
   mpSlots[target].lastSeenMs = now;
   mpSlots[target].rxLen = 0;
 
@@ -537,59 +578,66 @@ void readWsSlot(int idx) {
     return;
   }
 
-  int av = sl.sock.available();
-  if (av > 0 && sl.rxLen < sizeof(sl.rx)) {
-    int room = static_cast<int>(sizeof(sl.rx)) - static_cast<int>(sl.rxLen);
-    int toRead = av < room ? av : room;
-    int got = sl.sock.read(sl.rx + sl.rxLen, static_cast<size_t>(toRead));
-    if (got > 0) sl.rxLen += static_cast<uint16_t>(got);
-  }
-
-  while (sl.rxLen >= 2) {
-    uint8_t op = sl.rx[0] & 0x0F;
-    uint8_t b1 = sl.rx[1];
-    bool masked = (b1 & 0x80) != 0;
-    uint16_t payLen = b1 & 0x7F;
-    uint16_t hdrLen = 2;
-
-    if (payLen == 126) {
-      if (sl.rxLen < 4) break;
-      payLen = (static_cast<uint16_t>(sl.rx[2]) << 8) | sl.rx[3];
-      hdrLen = 4;
-    } else if (payLen == 127) {
-      dropSlot(idx);
-      return;
+  for (int pass = 0; pass < 4 && sl.active; pass++) {
+    int av = sl.sock.available();
+    if (av <= 0 && sl.rxLen < 2) break;
+    if (av > 0 && sl.rxLen < sizeof(sl.rx)) {
+      int room = static_cast<int>(sizeof(sl.rx)) - static_cast<int>(sl.rxLen);
+      int toRead = av < room ? av : room;
+      int got = sl.sock.read(sl.rx + sl.rxLen, static_cast<size_t>(toRead));
+      if (got > 0) sl.rxLen += static_cast<uint16_t>(got);
     }
+    if (sl.rxLen < 2) break;
 
-    if (payLen > 520) {
-      dropSlot(idx);
-      return;
+    uint16_t processedBefore = sl.rxLen;
+    while (sl.rxLen >= 2 && sl.active) {
+      uint8_t op = sl.rx[0] & 0x0F;
+      uint8_t b1 = sl.rx[1];
+      bool masked = (b1 & 0x80) != 0;
+      uint16_t payLen = b1 & 0x7F;
+      uint16_t hdrLen = 2;
+
+      if (payLen == 126) {
+        if (sl.rxLen < 4) break;
+        payLen = (static_cast<uint16_t>(sl.rx[2]) << 8) | sl.rx[3];
+        hdrLen = 4;
+      } else if (payLen == 127) {
+        dropSlot(idx);
+        return;
+      }
+
+      if (payLen > 520) {
+        dropSlot(idx);
+        return;
+      }
+
+      uint16_t tot = hdrLen + (masked ? 4 : 0) + payLen;
+      if (sl.rxLen < tot) break;
+
+      if (masked) {
+        const uint8_t* m = sl.rx + hdrLen;
+        uint8_t* p = sl.rx + hdrLen + 4;
+        for (uint16_t i = 0; i < payLen; i++) p[i] ^= m[i & 3];
+      }
+
+      const char* payPtr = reinterpret_cast<const char*>(sl.rx + hdrLen + (masked ? 4 : 0));
+      if (op == 0x8) {
+        dropSlot(idx);
+        return;
+      } else if (op == 0x9) {
+        wsSendFrame(sl.sock, 0xA, payPtr, payLen, false);
+        sl.lastSeenMs = millis();
+      } else if (op == 0x1 || op == 0x0) {
+        handleWsPayload(idx, payPtr, payLen);
+        if (!sl.active) return;
+      }
+
+      if (tot < sl.rxLen) {
+        memmove(sl.rx, sl.rx + tot, sl.rxLen - tot);
+      }
+      sl.rxLen -= tot;
     }
-
-    uint16_t tot = hdrLen + (masked ? 4 : 0) + payLen;
-    if (sl.rxLen < tot) break;
-
-    if (masked) {
-      const uint8_t* m = sl.rx + hdrLen;
-      uint8_t* p = sl.rx + hdrLen + 4;
-      for (uint16_t i = 0; i < payLen; i++) p[i] ^= m[i & 3];
-    }
-
-    const char* payPtr = reinterpret_cast<const char*>(sl.rx + hdrLen + (masked ? 4 : 0));
-    if (op == 0x8) {
-      dropSlot(idx);
-      return;
-    } else if (op == 0x9) {
-      wsSendFrame(sl.sock, 0xA, payPtr, payLen);
-      sl.lastSeenMs = millis();
-    } else if (op == 0x1 || op == 0x0) {
-      handleWsPayload(idx, payPtr, payLen);
-    }
-
-    if (tot < sl.rxLen) {
-      memmove(sl.rx, sl.rx + tot, sl.rxLen - tot);
-    }
-    sl.rxLen -= tot;
+    if (sl.rxLen == processedBefore && av <= 0) break;
   }
 }
 
@@ -750,10 +798,9 @@ void handleApiSave() {
     float km = server.arg("km").toFloat();
     if (isfinite(km) && km >= 0.0f && km < 1e7f) {
       if (km > savedState.totalKm) savedState.totalKm = km;
-      if (fabsf(savedState.totalKm - lastCommittedKm) >= 0.15f) {
-        lastCommittedKm = savedState.totalKm;
-        EEPROM.put(0, savedState);
-        EEPROM.commit();
+      if (fabsf(savedState.totalKm - lastCommittedKm) >= 0.50f) {
+        dirtyKmSave = true;
+        flushDeferredKm(false);
       }
     }
   }
@@ -1043,7 +1090,7 @@ void handleMp3Play() {
         handleMpWs();
         dnsServer.processNextRequest();
         yield();
-        delay(1);
+        if (millis() - stallStart > 4) delay(1);
       }
     }
     if (sent < static_cast<size_t>(n)) break;
@@ -1156,6 +1203,13 @@ void loop() {
   uint32_t now = millis();
   uint8_t clients = WiFi.softAPgetStationNum();
   uint8_t mpCnt = activeSlotCount();
+  if (clients == 0 && mpCnt > 0) {
+    for (int i = 0; i < 2; i++) {
+      if (mpSlots[i].active) dropSlot(i);
+      if (sseClients[i]) sseClients[i].stop();
+    }
+    mpCnt = 0;
+  }
   if (clients != lastClients && (now - lastStatusMs > 500)) {
     lastClients = clients;
     lastStatusMs = now;
@@ -1163,6 +1217,7 @@ void loop() {
     Serial.printf("Connected stations: %u | MP players: %u | Free heap: %u B | CPU: %u MHz\n",
                   clients, mpCnt, ESP.getFreeHeap(), cpuMhz);
   }
+  flushDeferredKm(false);
 
   // Power-saving CPU governor: NEVER sleep while 2 clients are connected!
   if (mpCnt >= 2 || clients >= 2) {

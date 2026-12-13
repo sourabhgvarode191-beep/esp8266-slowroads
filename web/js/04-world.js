@@ -8,6 +8,7 @@ const CHUNK_SZ=CHUNK_CELLS*CELL_SZ;
 const ROAD_CHUNK_SEGS=24;
 
 let posSpine=[], negSpine=[];
+let posFinalK=-1, negFinalK=0, lastNearestK=0;
 let terrainChunks=new Map(), roadChunks=new Map(), cloudChunks=new Map();
 
 function zoneType(s){
@@ -92,6 +93,7 @@ function ensureSpineRange(minK,maxK){
     const n0=makeRawNode(0,0,0,0,roadCurvature(0,0));
     posSpine.push(n0);
     negSpine[0]=n0;
+    posFinalK=-1; negFinalK=0; lastNearestK=0;
   }
   while(posSpine.length-1 < maxK + 28){
     const prev=posSpine[posSpine.length-1];
@@ -141,8 +143,8 @@ function ensureSpineRange(minK,maxK){
     nd.isBridge=(y-nd.rawH)>3.2;
     nd.yReady=true;
   };
-  for(let k=0;k<=maxK+10;k++)finalize(k);
-  for(let k=-1;k>=minK-10;k--)finalize(k);
+  for(let k=Math.max(0,posFinalK+1);k<=maxK+10;k++){finalize(k);posFinalK=k;}
+  for(let k=Math.min(-1,negFinalK-1);k>=minK-10;k--){finalize(k);negFinalK=k;}
 }
 
 function getNode(k){
@@ -157,11 +159,25 @@ function findNearestNode(wx,wz){
   while(pLast.z<wz+450){ensureSpineRange(0,pLast.k+120);pLast=posSpine[posSpine.length-1];}
   let nLast=negSpine[negSpine.length-1];
   while(nLast.z>wz-450){ensureSpineRange(nLast.k-120,0);nLast=negSpine[negSpine.length-1];}
-  let lo=-(negSpine.length-12), hi=posSpine.length-12;
-  while(lo<hi){
-    const mid=(lo+hi)>>1;
-    const nd=mid>=0?posSpine[mid]:negSpine[-mid];
-    if(nd.z<wz)lo=mid+1; else hi=mid;
+  const minBound=-(negSpine.length-12), maxBound=posSpine.length-12;
+  let lo=clamp(lastNearestK,minBound,maxBound);
+  const kL=clamp(lo-8,minBound,maxBound), kR=clamp(lo+8,minBound,maxBound);
+  const zL=(kL>=0?posSpine[kL]:negSpine[-kL]).z;
+  const zR=(kR>=0?posSpine[kR]:negSpine[-kR]).z;
+  if(wz>=zL && wz<=zR){
+    lo=kL;
+    while(lo<kR){
+      const nd=lo>=0?posSpine[lo]:negSpine[-lo];
+      if(nd.z<wz)lo++; else break;
+    }
+  }else{
+    let l=minBound, h=maxBound;
+    while(l<h){
+      const mid=(l+h)>>1;
+      const nd=mid>=0?posSpine[mid]:negSpine[-mid];
+      if(nd.z<wz)l=mid+1; else h=mid;
+    }
+    lo=l;
   }
   let bestK=lo, bestD2=1e18;
   for(let k=lo-10;k<=lo+10;k++){
@@ -169,6 +185,7 @@ function findNearestNode(wx,wz){
     const dx=wx-nd.x, dz=wz-nd.z, d2=dx*dx+dz*dz;
     if(d2<bestD2){bestD2=d2;bestK=k;}
   }
+  lastNearestK=bestK;
   return bestK;
 }
 
@@ -230,7 +247,8 @@ function sampleSurface(wx,wz){
 }
 
 /* ==================== Chunk Builders ==================== */
-function terrainColor(y,slope,B,jitter){
+const _tc=new Float32Array(3);
+function terrainColorInto(out,y,slope,B,jitter){
   let r,g,b;
   if(B.mode===2){
     if(y>42 && slope<0.45){r=B.peak[0];g=B.peak[1];b=B.peak[2];}
@@ -250,8 +268,10 @@ function terrainColor(y,slope,B,jitter){
     else{r=lerp(B.g1[0],B.g2[0],t);g=lerp(B.g1[1],B.g2[1],t);b=lerp(B.g1[2],B.g2[2],t);}
   }
   const j=(jitter-0.5)*0.055;
-  return[clamp(r+j,0,1),clamp(g+j,0,1),clamp(b+j,0,1)];
+  out[0]=clamp(r+j,0,1); out[1]=clamp(g+j,0,1); out[2]=clamp(b+j,0,1);
+  return out;
 }
+function terrainColor(y,slope,B,jitter){return terrainColorInto([0,0,0],y,slope,B,jitter);}
 
 function addTreeProp(mb,x,y,z,type,rng){
   const s=0.85+rng()*0.65, night=S.biomeIdx===4;
@@ -297,30 +317,38 @@ function addTreeProp(mb,x,y,z,type,rng){
   }
 }
 
+const _terrH=new Float32Array((CHUNK_CELLS+1)*(CHUNK_CELLS+1));
+function _addTerrTri(mb,x1,y1,z1,x2,y2,z2,x3,y3,z3,B,jit){
+  const ux=x2-x1,uy=y2-y1,uz=z2-z1, vx=x3-x1,vy=y3-y1,vz=z3-z1;
+  let nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
+  const l=Math.hypot(nx,ny,nz)||1; nx/=l; ny/=l; nz/=l;
+  terrainColorInto(_tc,(y1+y2+y3)*(1/3),1-Math.abs(ny),B,jit);
+  mb.tri(x1,y1,z1,x2,y2,z2,x3,y3,z3,_tc[0],_tc[1],_tc[2],nx,ny,nz);
+}
+
 function buildTerrainChunk(cx,cz){
   const B=BIOMES[S.biomeIdx];
-  const x0=cx*CHUNK_SZ, z0=cz*CHUNK_SZ, N=CHUNK_CELLS;
-  const H=new Float32Array((N+1)*(N+1));
-  for(let i=0;i<=N;i++)for(let j=0;j<=N;j++)H[i*(N+1)+j]=blendedTerrainH(x0+i*CELL_SZ,z0+j*CELL_SZ);
+  const x0=cx*CHUNK_SZ, z0=cz*CHUNK_SZ, N=CHUNK_CELLS, row=N+1;
+  for(let i=0;i<=N;i++){
+    const wx=x0+i*CELL_SZ, base=i*row;
+    for(let j=0;j<=N;j++)_terrH[base+j]=blendedTerrainH(wx,z0+j*CELL_SZ);
+  }
   const mb=new MeshBuf(N*N*6+360);
   const hash=((cx*73856093)^(cz*19349663)^(S.seed*83492791))>>>0;
   const rng=mulberry32(hash||1);
 
   for(let i=0;i<N;i++){
+    const ax=x0+i*CELL_SZ, bx=ax+CELL_SZ, i0=i*row, i1=(i+1)*row;
     for(let j=0;j<N;j++){
-      const ax=x0+i*CELL_SZ, az=z0+j*CELL_SZ, ay=H[i*(N+1)+j];
-      const bx=ax+CELL_SZ,   bz=az,           by=H[(i+1)*(N+1)+j];
-      const cxp=ax+CELL_SZ,  czp=az+CELL_SZ,  cyp=H[(i+1)*(N+1)+j+1];
-      const dx=ax,           dz=az+CELL_SZ,   dy=H[i*(N+1)+j+1];
-      const addTri=(x1,y1,z1,x2,y2,z2,x3,y3,z3)=>{
-        const ux=x2-x1,uy=y2-y1,uz=z2-z1, vx=x3-x1,vy=y3-y1,vz=z3-z1;
-        let nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
-        const l=Math.hypot(nx,ny,nz)||1; nx/=l; ny/=l; nz/=l;
-        const col=terrainColor((y1+y2+y3)/3, 1-Math.abs(ny), B, rng());
-        mb.tri(x1,y1,z1,x2,y2,z2,x3,y3,z3,col[0],col[1],col[2],nx,ny,nz);
-      };
-      if((i+j)&1){addTri(ax,ay,az,dx,dy,dz,bx,by,bz);addTri(bx,by,bz,dx,dy,dz,cxp,cyp,czp);}
-      else{addTri(ax,ay,az,dx,dy,dz,cxp,cyp,czp);addTri(ax,ay,az,cxp,cyp,czp,bx,by,bz);}
+      const az=z0+j*CELL_SZ, dz=az+CELL_SZ;
+      const ay=_terrH[i0+j], by=_terrH[i1+j], cyp=_terrH[i1+j+1], dy=_terrH[i0+j+1];
+      if((i+j)&1){
+        _addTerrTri(mb,ax,ay,az,ax,dy,dz,bx,by,az,B,rng());
+        _addTerrTri(mb,bx,by,az,ax,dy,dz,bx,cyp,dz,B,rng());
+      }else{
+        _addTerrTri(mb,ax,ay,az,ax,dy,dz,bx,cyp,dz,B,rng());
+        _addTerrTri(mb,ax,ay,az,bx,cyp,dz,bx,by,az,B,rng());
+      }
     }
   }
 
@@ -345,6 +373,18 @@ function buildTerrainChunk(cx,cz){
   return res?{vbo:res.vbo,count:res.count,obs}:null;
 }
 
+function _roadStrip(mb,a,b,l0,l1,y0,y1,c,shade){
+  const bl0=clamp(l0,-ROAD_HW,ROAD_HW), bl1=clamp(l1,-ROAD_HW,ROAD_HW);
+  mb.quad(
+    a.x+a.nx*l0, a.y+a.bank*bl0+y0, a.z+a.nz*l0,
+    b.x+b.nx*l0, b.y+b.bank*bl0+y0, b.z+b.nz*l0,
+    b.x+b.nx*l1, b.y+b.bank*bl1+y1, b.z+b.nz*l1,
+    a.x+a.nx*l1, a.y+a.bank*bl1+y1, a.z+a.nz*l1,
+    c[0]*shade, c[1]*shade, c[2]*shade
+  );
+}
+const _SHARP_COL=[0.96,0.74,0.22];
+
 function buildRoadChunk(rcIdx){
   const B=BIOMES[S.biomeIdx];
   const kStart=rcIdx*ROAD_CHUNK_SEGS, kEnd=kStart+ROAD_CHUNK_SEGS;
@@ -356,23 +396,15 @@ function buildRoadChunk(rcIdx){
     const dash=((Math.abs(k)%6)<3);
     const midCol=dash?B.mid:B.road;
     const sharp=Math.abs(a.curv)>0.016;
-    const edgeCol=sharp?[0.96,0.74,0.22]:B.line; // Yellow alert edge stripes on sharp corners!
-
-    const strips=[
-      [-SHLD_HW,-ROAD_HW,-0.18,0.0,B.shld],
-      [-ROAD_HW,-4.22,0.025,0.025,edgeCol],
-      [-4.22,-0.14,0.0,0.0,B.road],
-      [-0.14, 0.14,0.024,0.024,midCol],
-      [ 0.14, 4.22,0.0,0.0,B.road],
-      [ 4.22,ROAD_HW,0.025,0.025,edgeCol],
-      [ ROAD_HW,SHLD_HW,0.0,-0.18,B.shld]
-    ];
-    for(let s=0;s<strips.length;s++){
-      const [l0,l1,y0,y1,c]=strips[s];
-      const p0=pt(a,l0,y0), p1=pt(b,l0,y0), p2=pt(b,l1,y1), p3=pt(a,l1,y1);
-      const shade=(k&1)?1.0:0.97;
-      mb.quad(...p0,...p1,...p2,...p3,c[0]*shade,c[1]*shade,c[2]*shade);
-    }
+    const edgeCol=sharp?_SHARP_COL:B.line; // Yellow alert edge stripes on sharp corners!
+    const shade=(k&1)?1.0:0.97;
+    _roadStrip(mb,a,b,-SHLD_HW,-ROAD_HW,-0.18,0.0,B.shld,shade);
+    _roadStrip(mb,a,b,-ROAD_HW,-4.22,0.025,0.025,edgeCol,shade);
+    _roadStrip(mb,a,b,-4.22,-0.14,0.0,0.0,B.road,shade);
+    _roadStrip(mb,a,b,-0.14, 0.14,0.024,0.024,midCol,shade);
+    _roadStrip(mb,a,b, 0.14, 4.22,0.0,0.0,B.road,shade);
+    _roadStrip(mb,a,b, 4.22,ROAD_HW,0.025,0.025,edgeCol,shade);
+    _roadStrip(mb,a,b, ROAD_HW,SHLD_HW,0.0,-0.18,B.shld,shade);
 
     // Raised Speed Bumpers on Zone 3 approaches
     if(a.hasBumper){

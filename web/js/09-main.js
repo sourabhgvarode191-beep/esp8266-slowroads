@@ -103,20 +103,20 @@ function stepEffectsAndCam(dt,throttle,spdAbs,vLat,halfW,halfL,nfx,nfz,nrx,nrz,W
   const distStep=Math.hypot(car.vx,car.vz)*dt;
   S.tripM+=distStep; S.totalM+=distStep;
   lsAcc+=dt;
-  if(lsAcc>=2.0){lsAcc=0;localStorage.setItem("sr_total_m",String(S.totalM));}
+  if(lsAcc>=5.0 && distStep>0.001){lsAcc=0;localStorage.setItem("sr_total_m",String(S.totalM));}
 
   const spdRatio=clamp(spdAbs/51.67,0,1);
   const shake=spdAbs>36?((Math.random()-0.5)*0.015*spdRatio):0;
   if(S.camIdx===1){
     const pass=isPassenger();
     const sx=pass?-driverSeatX():driverSeatX();
-    const eye=carLocalToWorld(sx, 1.08+car.bumpSusp*0.2+shake, -0.05, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
-    const gaze=carLocalToWorld(sx + (pass?0:car.steer*4.8), 0.96, 26.0, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
+    const eye=carLocalToWorldInto(_camEye,sx, 1.08+car.bumpSusp*0.2+shake, -0.05, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
+    const gaze=carLocalToWorldInto(_camGaze,sx + (pass?0:car.steer*4.8), 0.96, 26.0, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
     cam.x=eye[0]; cam.y=eye[1]; cam.z=eye[2];
     cam.tx=gaze[0]; cam.ty=gaze[1]; cam.tz=gaze[2];
   }else if(S.camIdx===3){
-    const eye=carLocalToWorld(0, 1.24, 0.45, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
-    const gaze=carLocalToWorld(0, 1.05, 25.0, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
+    const eye=carLocalToWorldInto(_camEye,0, 1.24, 0.45, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
+    const gaze=carLocalToWorldInto(_camGaze,0, 1.05, 25.0, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
     cam.x=eye[0]; cam.y=eye[1]; cam.z=eye[2]; cam.tx=gaze[0]; cam.ty=gaze[1]; cam.tz=gaze[2];
   }else{
     const dist=S.camIdx===0?(7.8+spdRatio*1.9):S.camIdx===2?5.4:15.5;
@@ -383,26 +383,53 @@ function stepPhysics(dt){
   stepEffectsAndCam(dt,throttle,spdAbs,vLat,halfW,halfL,nfx,nfz,nrx,nrz,W);
 }
 
+const _camEye=new Float32Array(3), _camGaze=new Float32Array(3), _wPt=new Float32Array(3);
+const _skyZen=new Float32Array(3), _skyMid=new Float32Array(3), _fogCol=new Float32Array(3);
+const _sunCol=new Float32Array(3), _skyAmb=new Float32Array(3), _gndAmb=new Float32Array(3);
+const _DUST_SNOW=[0.9,0.94,0.98], _DUST_SAND=[0.82,0.60,0.42], _DUST_DIRT=[0.72,0.68,0.58];
+function _mixGreyInto(out,c,t){const g=(c[0]+c[1]+c[2])*(1/3);out[0]=lerp(c[0],g*0.92,t);out[1]=lerp(c[1],g*0.95,t);out[2]=lerp(c[2],g*1.02,t);}
+function _scaleV3Into(out,c,s){out[0]=c[0]*s;out[1]=c[1]*s;out[2]=c[2]*s;}
+
+function _pruneGridChunks(map,ccx,ccz,lim){
+  for(const [key,ch] of map){
+    const c=key.indexOf(","), x=+key.slice(0,c), z=+key.slice(c+1);
+    if(Math.abs(x-ccx)>lim||Math.abs(z-ccz)>lim){delBuf(ch);map.delete(key);}
+  }
+}
+
 function updateChunks(){
   const ccx=Math.floor(car.x/CHUNK_SZ), ccz=Math.floor(car.z/CHUNK_SZ), rad=S.drawRad;
-  for(const [key,ch] of terrainChunks){const [x,z]=key.split(",").map(Number);if(Math.abs(x-ccx)>rad+1||Math.abs(z-ccz)>rad+1){delBuf(ch);terrainChunks.delete(key);}}
-  for(const [key,ch] of cloudChunks){const [x,z]=key.split(",").map(Number);if(Math.abs(x-ccx)>rad+2||Math.abs(z-ccz)>rad+2){delBuf(ch);cloudChunks.delete(key);}}
+  _pruneGridChunks(terrainChunks,ccx,ccz,rad+1);
+  _pruneGridChunks(cloudChunks,ccx,ccz,rad+2);
 
-  let built=0;
-  const buildCap=terrainChunks.size<25?12:2;
-  for(let r=0;r<=rad&&built<buildCap;r++){
-    for(let dx=-r;dx<=r&&built<buildCap;dx++){
-      for(let dz=-r;dz<=r&&built<buildCap;dz++){
+  const bootMode=terrainChunks.size<9 || roadChunks.size<3;
+  const terrCap=bootMode?9:1;
+  let builtTerr=0, builtCloud=0;
+  const cloudCap=bootMode?9:1;
+  for(let r=0;r<=rad&&(builtTerr<terrCap||(S.fxLevel>0&&builtCloud<cloudCap));r++){
+    for(let dx=-r;dx<=r&&(builtTerr<terrCap||(S.fxLevel>0&&builtCloud<cloudCap));dx++){
+      for(let dz=-r;dz<=r&&(builtTerr<terrCap||(S.fxLevel>0&&builtCloud<cloudCap));dz++){
         if(Math.max(Math.abs(dx),Math.abs(dz))!==r)continue;
         const gx=ccx+dx, gz=ccz+dz, k=gx+","+gz;
-        if(!terrainChunks.has(k)){terrainChunks.set(k,buildTerrainChunk(gx,gz));built++;}
-        if(S.fxLevel>0 && !cloudChunks.has(k)){cloudChunks.set(k,buildCloudChunk(gx,gz));}
+        if(builtTerr<terrCap && !terrainChunks.has(k)){terrainChunks.set(k,buildTerrainChunk(gx,gz));builtTerr++;}
+        if(S.fxLevel>0 && (bootMode||builtTerr===0) && builtCloud<cloudCap && !cloudChunks.has(k)){
+          cloudChunks.set(k,buildCloudChunk(gx,gz));builtCloud++;
+        }
       }
     }
   }
   const curRc=Math.floor(car.s/(ROAD_CHUNK_SEGS*DS)), rRad=rad*3;
   for(const [rk,rc] of roadChunks){if(Math.abs(rk-curRc)>rRad+2){delBuf(rc);roadChunks.delete(rk);}}
-  for(let rk=curRc-rRad;rk<=curRc+rRad;rk++){if(!roadChunks.has(rk))roadChunks.set(rk,buildRoadChunk(rk));}
+  const roadCap=bootMode?(rRad*2+1):(builtTerr?1:2);
+  let builtRoad=0;
+  for(let d=0;d<=rRad&&builtRoad<roadCap;d++){
+    const a=curRc+d;
+    if(!roadChunks.has(a)){roadChunks.set(a,buildRoadChunk(a));builtRoad++;}
+    if(d>0&&builtRoad<roadCap){
+      const b=curRc-d;
+      if(!roadChunks.has(b)){roadChunks.set(b,buildRoadChunk(b));builtRoad++;}
+    }
+  }
 }
 
 function render(now){
@@ -432,9 +459,12 @@ function render(now){
   let rl=Math.hypot(rx,ry,rz)||1; rx/=rl; ry/=rl; rz/=rl;
   const ux=ry*fz-rz*fy, uy=rz*fx-rx*fz, uz=rx*fy-ry*fx;
 
-  const mixGrey=(c,t)=>{const g=(c[0]+c[1]+c[2])/3;return[lerp(c[0],g*0.92,t),lerp(c[1],g*0.95,t),lerp(c[2],g*1.02,t)];};
-  const skyZen=mixGrey(B.skyZen,W.skyDesat), skyMid=mixGrey(B.skyMid,W.skyDesat), fogCol=mixGrey(B.fog,W.skyDesat*0.9);
-  const sunCol=B.sunCol.map(v=>v*W.sunMul), skyAmb=B.skyAmb.map(v=>v*W.ambMul), gndAmb=B.gndAmb.map(v=>v*W.ambMul);
+  _mixGreyInto(_skyZen,B.skyZen,W.skyDesat);
+  _mixGreyInto(_skyMid,B.skyMid,W.skyDesat);
+  _mixGreyInto(_fogCol,B.fog,W.skyDesat*0.9);
+  _scaleV3Into(_sunCol,B.sunCol,W.sunMul);
+  _scaleV3Into(_skyAmb,B.skyAmb,W.ambMul);
+  _scaleV3Into(_gndAmb,B.gndAmb,W.ambMul);
   const fogDens=B.fogDens*W.fogMul*(S.drawRad<=2?1.25:1.0);
 
   gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
@@ -445,21 +475,21 @@ function render(now){
   gl.enableVertexAttribArray(skyLoc.aPos);
   gl.vertexAttribPointer(skyLoc.aPos,2,gl.FLOAT,false,0,0);
   gl.uniform3f(skyLoc.uCamFwd,fx,fy,fz); gl.uniform3f(skyLoc.uCamRight,rx,ry,rz); gl.uniform3f(skyLoc.uCamUp,ux,uy,uz);
-  gl.uniform3fv(skyLoc.uZen,skyZen); gl.uniform3fv(skyLoc.uMid,skyMid); gl.uniform3fv(skyLoc.uHoriz,fogCol);
-  gl.uniform3fv(skyLoc.uSunDir,B.sunDir); gl.uniform3fv(skyLoc.uSunCol,sunCol);
+  gl.uniform3fv(skyLoc.uZen,_skyZen); gl.uniform3fv(skyLoc.uMid,_skyMid); gl.uniform3fv(skyLoc.uHoriz,_fogCol);
+  gl.uniform3fv(skyLoc.uSunDir,B.sunDir); gl.uniform3fv(skyLoc.uSunCol,_sunCol);
   gl.uniform1f(skyLoc.uAspect,asp); gl.uniform1f(skyLoc.uTanHalfFov,Math.tan(fovRad*0.5));
   gl.uniform1f(skyLoc.uStars,B.starAmt*(1-W.skyDesat)); gl.uniform1f(skyLoc.uSunAmt,W.sunMul); gl.uniform1f(skyLoc.uTone,S.tone);
   gl.drawArrays(gl.TRIANGLES,0,6);
 
   gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.useProgram(worldProg);
-  const sunL=Math.hypot(...B.sunDir)||1, sdx=B.sunDir[0]/sunL, sdy=B.sunDir[1]/sunL, sdz=B.sunDir[2]/sunL;
+  const sunL=Math.hypot(B.sunDir[0],B.sunDir[1],B.sunDir[2])||1, sdx=B.sunDir[0]/sunL, sdy=B.sunDir[1]/sunL, sdz=B.sunDir[2]/sunL;
   const lOn=(isPassenger()&&peer.active)?(peer.lgt?1.0:0.0):((S.lightsManual!==null?S.lightsManual:!!(B.lights||W.rain))?1.0:0.0);
   const cfx=Math.sin(car.yaw), cfz=Math.cos(car.yaw);
 
   gl.uniformMatrix4fv(wLoc.uVP,false,mVP); gl.uniformMatrix4fv(wLoc.uModel,false,mIdent);
   gl.uniform3f(wLoc.uCamPos,cam.x,cam.y,cam.z); gl.uniform3f(wLoc.uCarPos,car.x,car.y,car.z); gl.uniform3f(wLoc.uCarFwd,cfx,0,cfz);
-  gl.uniform3f(wLoc.uSunDir,sdx,sdy,sdz); gl.uniform3fv(wLoc.uSunCol,sunCol); gl.uniform3fv(wLoc.uSkyAmb,skyAmb);
-  gl.uniform3fv(wLoc.uGndAmb,gndAmb); gl.uniform3fv(wLoc.uFogCol,fogCol); gl.uniform1f(wLoc.uFogDens,fogDens);
+  gl.uniform3f(wLoc.uSunDir,sdx,sdy,sdz); gl.uniform3fv(wLoc.uSunCol,_sunCol); gl.uniform3fv(wLoc.uSkyAmb,_skyAmb);
+  gl.uniform3fv(wLoc.uGndAmb,_gndAmb); gl.uniform3fv(wLoc.uFogCol,_fogCol); gl.uniform1f(wLoc.uFogDens,fogDens);
   gl.uniform1f(wLoc.uHeadlight,lOn); gl.uniform1f(wLoc.uEmissive,0.0); gl.uniform1f(wLoc.uWet,S.shadowsOn?W.wet:0.0);
   gl.uniform1f(wLoc.uTone,S.tone); gl.uniform1f(wLoc.uAlpha,1.0);
 
@@ -475,8 +505,8 @@ function render(now){
     gl.vertexAttribPointer(watLoc.aXZ,2,gl.FLOAT,false,0,0);
     gl.uniformMatrix4fv(watLoc.uVP,false,mVP); gl.uniform3f(watLoc.uCamPos,cam.x,cam.y,cam.z);
     gl.uniform1f(watLoc.uWaterY,B.waterY); gl.uniform1f(watLoc.uTime,(now*0.001)%628.31853);
-    gl.uniform3f(watLoc.uSunDir,sdx,sdy,sdz); gl.uniform3fv(watLoc.uSunCol,sunCol); gl.uniform3fv(watLoc.uSkyZen,skyZen);
-    gl.uniform3fv(watLoc.uFogCol,fogCol); gl.uniform1f(watLoc.uFogDens,fogDens);
+    gl.uniform3f(watLoc.uSunDir,sdx,sdy,sdz); gl.uniform3fv(watLoc.uSunCol,_sunCol); gl.uniform3fv(watLoc.uSkyZen,_skyZen);
+    gl.uniform3fv(watLoc.uFogCol,_fogCol); gl.uniform1f(watLoc.uFogDens,fogDens);
     gl.drawArrays(gl.TRIANGLES,0,waterCount);
     gl.useProgram(worldProg);
   }
@@ -487,7 +517,7 @@ function render(now){
   }
 
   partMesh.n=0;
-  const pCol=B.mode===2?[0.9,0.94,0.98]:B.mode===1?[0.82,0.60,0.42]:[0.72,0.68,0.58];
+  const pCol=B.mode===2?_DUST_SNOW:B.mode===1?_DUST_SAND:_DUST_DIRT;
   for(let i=0;i<MAX_PART;i++){
     const p=parts[i];
     if(p.life>0){
@@ -518,7 +548,7 @@ function render(now){
     bindWorldVbo(carCabinMesh.vbo); gl.drawArrays(gl.TRIANGLES,0,carCabinMesh.count);
 
     const sx=driverSeatX();
-    const swPos=carLocalToWorld(sx,0.80,0.42,car.x,car.y+0.04,car.z,car.yaw,car.pitch,car.roll);
+    const swPos=carLocalToWorldInto(_wPt,sx,0.80,0.42,car.x,car.y+0.04,car.z,car.yaw,car.pitch,car.roll);
     mat4TRS(mModel,swPos[0],swPos[1],swPos[2],car.yaw,car.pitch-0.38,car.roll-car.steer*2.8);
     gl.uniformMatrix4fv(wLoc.uModel,false,mModel);
     bindWorldVbo(steerWheelMesh.vbo); gl.drawArrays(gl.TRIANGLES,0,steerWheelMesh.count);
@@ -577,10 +607,10 @@ function drawExtCar(x,y,z,yaw,pitch,roll,steer,wheelRot,brkOn,lgtEm,ci,shM,bdM,b
 
   gl.uniform1f(wLoc.uEmissive,0.0); bindWorldVbo(whM.vbo);
   const wRad=ci===2?0.42:0.34, wz=def.len*0.32, wx=def.wid*0.48;
-  const wPos=[[-wx,wRad,wz,steer],[wx,wRad,wz,steer],[-wx,wRad,-wz,0],[wx,wRad,-wz,0]];
   mat4TRS(mW1,0,0,0,yaw,pitch,roll);
-  for(const [lx,ly,lz,st] of wPos){
-    const wp=carLocalToWorld(lx,ly,lz,x,y+0.04,z,yaw,pitch,roll);
+  for(let i=0;i<4;i++){
+    const lx=(i&1)?wx:-wx, lz=(i<2)?wz:-wz, st=(i<2)?steer:0;
+    const wp=carLocalToWorldInto(_wPt,lx,wRad,lz,x,y+0.04,z,yaw,pitch,roll);
     mW1[12]=wp[0]; mW1[13]=wp[1]; mW1[14]=wp[2];
     mat4TRS(mW2,0,0,0,st,wheelRot,0);
     mat4Mul(mModel,mW1,mW2);

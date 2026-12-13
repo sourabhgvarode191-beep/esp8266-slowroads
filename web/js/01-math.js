@@ -12,6 +12,9 @@ function mulberry32(a){
   };
 }
 
+const _GX=new Float32Array([1,-1,1,-1,2,2,-2,-2]);
+const _GY=new Float32Array([2,2,-2,-2,1,-1,1,-1]);
+
 class Noise2D{
   constructor(seed){
     const r=mulberry32(seed);
@@ -27,20 +30,22 @@ class Noise2D{
   fade(t){return t*t*t*(t*(t*6-15)+10)}
   grad(h,x,y){
     const g=h&7;
-    const u=g<4?x:y, v=g<4?y:x;
-    return((g&1)?-u:u)+((g&2)?-2*v:2*v);
+    return _GX[g]*x+_GY[g]*y;
   }
   noise(x,y){
-    const X=Math.floor(x)&255, Y=Math.floor(y)&255;
-    x-=Math.floor(x); y-=Math.floor(y);
-    const u=this.fade(x), v=this.fade(y);
+    const fx=x|0, ix=x<fx?fx-1:fx;
+    const fy=y|0, iy=y<fy?fy-1:fy;
+    const X=ix&255, Y=iy&255;
+    x-=ix; y-=iy;
+    const u=x*x*x*(x*(x*6-15)+10), v=y*y*y*(y*(y*6-15)+10);
     const p=this.p;
     const A=p[X]+Y, B=p[X+1]+Y;
-    return lerp(
-      lerp(this.grad(p[A],x,y), this.grad(p[B],x-1,y), u),
-      lerp(this.grad(p[A+1],x,y-1), this.grad(p[B+1],x-1,y-1), u),
-      v
-    )*0.45;
+    const g00=p[A]&7, g10=p[B]&7, g01=p[A+1]&7, g11=p[B+1]&7;
+    const x1=x-1, y1=y-1;
+    const n00=_GX[g00]*x+_GY[g00]*y, n10=_GX[g10]*x1+_GY[g10]*y;
+    const n01=_GX[g01]*x+_GY[g01]*y1, n11=_GX[g11]*x1+_GY[g11]*y1;
+    const a=n00+(n10-n00)*u, b=n01+(n11-n01)*u;
+    return (a+(b-a)*v)*0.45;
   }
   fbm(x,y,oct=4){
     let s=0,a=0.5,f=1;
@@ -94,16 +99,21 @@ function mat4TRS(out,tx,ty,tz,yaw,pitch,roll){
   out[2]=cy*sp*sr-sy*cr; out[6]=sy*sr+cy*sp*cr; out[10]=cy*cp; out[14]=tz;
   out[3]=0;              out[7]=0;              out[11]=0;     out[15]=1;
 }
-function carLocalToWorld(lx,ly,lz,tx,ty,tz,yaw,pitch,roll){
+function carLocalToWorldInto(out,lx,ly,lz,tx,ty,tz,yaw,pitch,roll){
   const cy=Math.cos(yaw), sy=Math.sin(yaw);
   const cp=Math.cos(pitch), sp=Math.sin(pitch);
   const cr=Math.cos(roll), sr=Math.sin(roll);
-  return[
-    tx + (cy*cr+sy*sp*sr)*lx + (sy*sp*cr-cy*sr)*ly + (sy*cp)*lz,
-    ty + (cp*sr)*lx          + (cp*cr)*ly          + (-sp)*lz,
-    tz + (cy*sp*sr-sy*cr)*lx + (sy*sr+cy*sp*cr)*ly + (cy*cp)*lz
-  ];
+  out[0]=tx + (cy*cr+sy*sp*sr)*lx + (sy*sp*cr-cy*sr)*ly + (sy*cp)*lz;
+  out[1]=ty + (cp*sr)*lx          + (cp*cr)*ly          + (-sp)*lz;
+  out[2]=tz + (cy*sp*sr-sy*cr)*lx + (sy*sr+cy*sp*cr)*ly + (cy*cp)*lz;
+  return out;
 }
+function carLocalToWorld(lx,ly,lz,tx,ty,tz,yaw,pitch,roll){
+  return carLocalToWorldInto([0,0,0],lx,ly,lz,tx,ty,tz,yaw,pitch,roll);
+}
+
+let _mbCone=new Float32Array(72);
+const _mbFol=new Float32Array(63); // 3 rings * 7 segs * 3 coords
 
 class MeshBuf{
   constructor(cap=4096){this.a=new Float32Array(cap*9);this.n=0;}
@@ -135,65 +145,72 @@ class MeshBuf{
   box(cx,cy,cz,sx,sy,sz,r,g,b,rotX=0){
     const hx=sx*0.5,hy=sy*0.5,hz=sz*0.5;
     const c=Math.cos(rotX), s=Math.sin(rotX);
-    const P=(x,y,z)=>[cx+x, cy+y*c-z*s, cz+y*s+z*c];
-    const p0=P(-hx,-hy,-hz), p1=P(hx,-hy,-hz), p2=P(hx,hy,-hz), p3=P(-hx,hy,-hz);
-    const p4=P(-hx,-hy, hz), p5=P(hx,-hy, hz), p6=P(hx,hy, hz), p7=P(-hx,hy, hz);
-    this.quad(...p4,...p5,...p6,...p7,r,g,b);
-    this.quad(...p1,...p0,...p3,...p2,r,g,b);
-    this.quad(...p5,...p1,...p2,...p6,r,g,b);
-    this.quad(...p0,...p4,...p7,...p3,r,g,b);
-    this.quad(...p3,...p7,...p6,...p2,r,g,b);
-    this.quad(...p0,...p1,...p5,...p4,r,g,b);
+    const xL=cx-hx, xR=cx+hx;
+    const yc0=-hy*c, yc1=hy*c, zc0=hy*s, zc1=-hy*s;
+    const ys0=-hz*s, ys1=hz*s, zs0=-hz*c, zs1=hz*c;
+    const y0=cy+yc0-ys0, z0=cz+zc1+zs0;
+    const y3=cy+yc1-ys0, z3=cz+zc0+zs0;
+    const y4=cy+yc0-ys1, z4=cz+zc1+zs1;
+    const y7=cy+yc1-ys1, z7=cz+zc0+zs1;
+    this.quad(xL,y4,z4, xR,y4,z4, xR,y7,z7, xL,y7,z7, r,g,b);
+    this.quad(xR,y0,z0, xL,y0,z0, xL,y3,z3, xR,y3,z3, r,g,b);
+    this.quad(xR,y4,z4, xR,y0,z0, xR,y3,z3, xR,y7,z7, r,g,b);
+    this.quad(xL,y0,z0, xL,y4,z4, xL,y7,z7, xL,y3,z3, r,g,b);
+    this.quad(xL,y3,z3, xL,y7,z7, xR,y7,z7, xR,y3,z3, r,g,b);
+    this.quad(xL,y0,z0, xR,y0,z0, xR,y4,z4, xL,y4,z4, r,g,b);
   }
   cone(cx,cy,cz,rad,h,segs,r,g,b,rng){
-    const top=[cx,cy+h,cz], pts=[];
+    if(segs*3>_mbCone.length)_mbCone=new Float32Array(segs*3);
+    const topY=cy+h, inv=Math.PI*2/segs;
     for(let i=0;i<segs;i++){
-      const a=i/segs*Math.PI*2;
+      const a=i*inv;
       const rr=rng?rad*(0.84+rng()*0.30):rad;
       const yy=rng?cy+(rng()-0.5)*0.22:cy;
-      pts.push([cx+Math.cos(a)*rr, yy, cz+Math.sin(a)*rr]);
+      const k=i*3;
+      _mbCone[k]=cx+Math.cos(a)*rr; _mbCone[k+1]=yy; _mbCone[k+2]=cz+Math.sin(a)*rr;
     }
     for(let i=0;i<segs;i++){
-      const p0=pts[i], p1=pts[(i+1)%segs], sh=0.92+0.12*((i&1)?1:-1);
-      this.tri(p1[0],p1[1],p1[2], p0[0],p0[1],p0[2], ...top, clamp(r*sh,0,1),clamp(g*sh,0,1),clamp(b*sh,0,1));
-      this.tri(cx,cy,cz, p0[0],p0[1],p0[2], p1[0],p1[1],p1[2], r*0.72,g*0.72,b*0.72);
+      const j=(i+1===segs)?0:(i+1);
+      const k0=i*3, k1=j*3, sh=0.92+0.12*((i&1)?1:-1);
+      this.tri(_mbCone[k1],_mbCone[k1+1],_mbCone[k1+2], _mbCone[k0],_mbCone[k0+1],_mbCone[k0+2], cx,topY,cz, clamp(r*sh,0,1),clamp(g*sh,0,1),clamp(b*sh,0,1));
+      this.tri(cx,cy,cz, _mbCone[k0],_mbCone[k0+1],_mbCone[k0+2], _mbCone[k1],_mbCone[k1+1],_mbCone[k1+2], r*0.72,g*0.72,b*0.72);
     }
   }
   taperCyl(cx,cy,cz,rBot,rTop,h,segs,r,g,b,tiltX=0,tiltZ=0){
+    const inv=Math.PI*2/segs;
     for(let i=0;i<segs;i++){
-      const a0=i/segs*Math.PI*2, a1=(i+1)/segs*Math.PI*2;
-      const x0=cx+Math.cos(a0)*rBot, z0=cz+Math.sin(a0)*rBot;
-      const x1=cx+Math.cos(a1)*rBot, z1=cz+Math.sin(a1)*rBot;
-      const tx0=cx+tiltX+Math.cos(a0)*rTop, tz0=cz+tiltZ+Math.sin(a0)*rTop;
-      const tx1=cx+tiltX+Math.cos(a1)*rTop, tz1=cz+tiltZ+Math.sin(a1)*rTop;
-      this.quad(x1,cy,z1, x0,cy,z0, tx0,cy+h,tz0, tx1,cy+h,tz1, r,g,b);
+      const a0=i*inv, a1=(i+1)*inv;
+      const ca0=Math.cos(a0), sa0=Math.sin(a0), ca1=Math.cos(a1), sa1=Math.sin(a1);
+      this.quad(cx+ca1*rBot,cy,cz+sa1*rBot, cx+ca0*rBot,cy,cz+sa0*rBot, cx+tiltX+ca0*rTop,cy+h,cz+tiltZ+sa0*rTop, cx+tiltX+ca1*rTop,cy+h,cz+tiltZ+sa1*rTop, r,g,b);
     }
   }
   foliage(cx,cy,cz,rx,ry,rz,r,g,b,rng){
-    const segs=7;
-    const ring=(yOff,radScale)=>{
-      const pts=[];
+    const segs=7, inv=Math.PI*2/segs;
+    const fillRing=(off,yOff,radScale)=>{
+      const y=cy+yOff*ry;
       for(let i=0;i<segs;i++){
-        const a=i/segs*Math.PI*2 + yOff*0.5;
-        const jit=rng?(0.84+rng()*0.30):1.0;
-        pts.push([cx+Math.cos(a)*rx*radScale*jit, cy+yOff*ry, cz+Math.sin(a)*rz*radScale*jit]);
+        const a=i*inv+yOff*0.5, jit=rng?(0.84+rng()*0.30):1.0;
+        const k=off+i*3;
+        _mbFol[k]=cx+Math.cos(a)*rx*radScale*jit;
+        _mbFol[k+1]=y;
+        _mbFol[k+2]=cz+Math.sin(a)*rz*radScale*jit;
       }
-      return pts;
     };
-    const rLow=ring(-0.42,0.86), rMid=ring(0.18,1.0), rTop=ring(0.68,0.56);
-    const bot=[cx,cy-ry*0.78,cz], top=[cx,cy+ry,cz];
+    fillRing(0,-0.42,0.86); fillRing(21,0.18,1.0); fillRing(42,0.68,0.56);
+    const botY=cy-ry*0.78, topY=cy+ry;
     for(let i=0;i<segs;i++){
-      const j=(i+1)%segs, sh=(i&1)?0.93:1.05;
-      this.tri(...bot, rLow[i][0],rLow[i][1],rLow[i][2], rLow[j][0],rLow[j][1],rLow[j][2], r*0.78,g*0.78,b*0.78);
-      this.quad(rLow[j][0],rLow[j][1],rLow[j][2], rLow[i][0],rLow[i][1],rLow[i][2], rMid[i][0],rMid[i][1],rMid[i][2], rMid[j][0],rMid[j][1],rMid[j][2], clamp(r*0.92*sh,0,1),clamp(g*0.92*sh,0,1),clamp(b*0.92*sh,0,1));
-      this.quad(rMid[j][0],rMid[j][1],rMid[j][2], rMid[i][0],rMid[i][1],rMid[i][2], rTop[i][0],rTop[i][1],rTop[i][2], rTop[j][0],rTop[j][1],rTop[j][2], clamp(r*sh,0,1),clamp(g*sh,0,1),clamp(b*sh,0,1));
-      this.tri(rTop[j][0],rTop[j][1],rTop[j][2], rTop[i][0],rTop[i][1],rTop[i][2], ...top, clamp(r*1.08,0,1),clamp(g*1.08,0,1),clamp(b*1.08,0,1));
+      const j=(i+1)%segs, i3=i*3, j3=j*3, sh=(i&1)?0.93:1.05;
+      const m0=21+i3, m1=21+j3, t0=42+i3, t1=42+j3;
+      this.tri(cx,botY,cz, _mbFol[i3],_mbFol[i3+1],_mbFol[i3+2], _mbFol[j3],_mbFol[j3+1],_mbFol[j3+2], r*0.78,g*0.78,b*0.78);
+      this.quad(_mbFol[j3],_mbFol[j3+1],_mbFol[j3+2], _mbFol[i3],_mbFol[i3+1],_mbFol[i3+2], _mbFol[m0],_mbFol[m0+1],_mbFol[m0+2], _mbFol[m1],_mbFol[m1+1],_mbFol[m1+2], clamp(r*0.92*sh,0,1),clamp(g*0.92*sh,0,1),clamp(b*0.92*sh,0,1));
+      this.quad(_mbFol[m1],_mbFol[m1+1],_mbFol[m1+2], _mbFol[m0],_mbFol[m0+1],_mbFol[m0+2], _mbFol[t0],_mbFol[t0+1],_mbFol[t0+2], _mbFol[t1],_mbFol[t1+1],_mbFol[t1+2], clamp(r*sh,0,1),clamp(g*sh,0,1),clamp(b*sh,0,1));
+      this.tri(_mbFol[t1],_mbFol[t1+1],_mbFol[t1+2], _mbFol[t0],_mbFol[t0+1],_mbFol[t0+2], cx,topY,cz, clamp(r*1.08,0,1),clamp(g*1.08,0,1),clamp(b*1.08,0,1));
     }
   }
   cylX(cx,cy,cz,rad,w,segs,r,g,b){
-    const hw=w*0.5;
+    const hw=w*0.5, inv=Math.PI*2/segs;
     for(let i=0;i<segs;i++){
-      const a0=i/segs*Math.PI*2, a1=(i+1)/segs*Math.PI*2;
+      const a0=i*inv, a1=(i+1)*inv;
       const y0=cy+Math.cos(a0)*rad, z0=cz+Math.sin(a0)*rad;
       const y1=cy+Math.cos(a1)*rad, z1=cz+Math.sin(a1)*rad;
       this.quad(cx-hw,y0,z0, cx+hw,y0,z0, cx+hw,y1,z1, cx-hw,y1,z1, r,g,b);
@@ -202,14 +219,14 @@ class MeshBuf{
     }
   }
   cylZ(cx,cy,cz,rad,len,segs,r,g,b,tiltX=0){
-    const hl=len*0.5, c=Math.cos(tiltX), s=Math.sin(tiltX);
-    const rot=(x,y,z)=>[cx+x, cy+y*c-z*s, cz+y*s+z*c];
+    const hl=len*0.5, c=Math.cos(tiltX), s=Math.sin(tiltX), inv=Math.PI*2/segs;
+    const ys=hl*s, zc=hl*c;
     for(let i=0;i<segs;i++){
-      const a0=i/segs*Math.PI*2, a1=(i+1)/segs*Math.PI*2;
-      const x0=Math.cos(a0)*rad, y0=Math.sin(a0)*rad;
-      const x1=Math.cos(a1)*rad, y1=Math.sin(a1)*rad;
-      const p0=rot(x0,y0,-hl), p1=rot(x1,y1,-hl), p2=rot(x1,y1,hl), p3=rot(x0,y0,hl);
-      this.quad(...p0,...p1,...p2,...p3,r,g,b);
+      const a0=i*inv, a1=(i+1)*inv;
+      const x0=cx+Math.cos(a0)*rad, ly0=Math.sin(a0)*rad;
+      const x1=cx+Math.cos(a1)*rad, ly1=Math.sin(a1)*rad;
+      const y0c=cy+ly0*c, y1c=cy+ly1*c, z0s=cz+ly0*s, z1s=cz+ly1*s;
+      this.quad(x0,y0c+ys,z0s-zc, x1,y1c+ys,z1s-zc, x1,y1c-ys,z1s+zc, x0,y0c-ys,z0s+zc, r,g,b);
     }
   }
   upload(existing){

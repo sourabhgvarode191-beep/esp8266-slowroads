@@ -102,25 +102,40 @@ function updatePingUi(){
 }
 
 function sendCarState(){
-  if(!mpNet.ws||mpNet.ws.readyState!==1)return;
+  const ws=mpNet.ws;
+  if(!ws||ws.readyState!==1)return;
   const now=performance.now();
-  if(now-mpNet.lastPingTx>=850){
+  const qLen=ws.bufferedAmount||0;
+  if(now-mpNet.lastPingTx>=850 && qLen<=384){
     mpNet.lastPingTx=now;
-    try{mpNet.ws.send("Q,"+Math.round(now));}catch(_){}
+    try{ws.send("Q,"+Math.round(now));}catch(_){}
   }
   if(mpNet.role!=="host"&&mpNet.role!=="drive")return;
   if(!mpNet.peerPresent){
-    if(now-mpNet.lastTx>2000){mpNet.lastTx=now;try{mpNet.ws.send("P");}catch(_){}}
+    if(now-mpNet.lastTx>2000 && qLen===0){mpNet.lastTx=now;try{ws.send("P");}catch(_){}}
     return;
   }
-  if(now-mpNet.lastTx<33)return;
+  const idle=Math.abs(car.speed)<0.25 && Math.abs(car.yawRate)<0.01 && !brakingNow;
+  const cadence=idle?90:40;
+  if(now-mpNet.lastTx<cadence || qLen>192)return;
   mpNet.lastTx=now;
   const lOn=(S.lightsManual!==null?S.lightsManual:!!(BIOMES[S.biomeIdx].lights||WEATHERS[S.weatherIdx].rain))?1:0;
   const pkt="S,"+car.x.toFixed(2)+","+car.y.toFixed(2)+","+car.z.toFixed(2)+","+car.yaw.toFixed(3)+","+
     car.speed.toFixed(2)+","+car.acc.toFixed(2)+","+car.yawRate.toFixed(3)+","+
     car.pitch.toFixed(3)+","+car.roll.toFixed(3)+","+car.steer.toFixed(3)+","+
     (brakingNow?1:0)+","+lOn+","+S.carIdx+","+S.paintIdx;
-  try{mpNet.ws.send(pkt);}catch(_){}
+  try{ws.send(pkt);}catch(_){}
+}
+
+function closeMpWsClean(){
+  clearTimeout(wsReconnTmr);
+  if(mpNet.ws && (mpNet.ws.readyState===0||mpNet.ws.readyState===1)){
+    try{mpNet.ws.close(1000,"bye");}catch(_){}
+  }
+}
+if(typeof addEventListener==="function"){
+  addEventListener("pagehide",closeMpWsClean);
+  addEventListener("beforeunload",closeMpWsClean);
 }
 
 let wsReconnTmr=0;
@@ -258,7 +273,7 @@ function syncEspInfo(){
 function saveEspProgress(){
   if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
   const km=S.totalM/1000;
-  if(km-lastSavedKm<0.15)return;
+  if(km-lastSavedKm<0.50)return;
   lastSavedKm=km;
   fetch("/api/save",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"km="+km.toFixed(2)}).catch(()=>{});
 }
