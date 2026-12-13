@@ -66,23 +66,42 @@ def strip_js_comments_safe(js: str) -> str:
     return "\n".join(ln for ln in lines if ln)
 
 
-def light_minify_html(html: str) -> str:
-    # Compact CSS block
-    def min_css(m):
-        css = m.group(1)
+def resolve_and_minify(html: str) -> tuple[str, int]:
+    web_dir = os.path.dirname(SRC_HTML)
+
+    def inline_css(m):
+        href = m.group(1)
+        css_path = os.path.join(web_dir, href)
+        with open(css_path, "r", encoding="utf-8") as cf:
+            css = cf.read()
         css = re.sub(r"/\*[\s\S]*?\*/", "", css)
         css = "\n".join(ln.strip() for ln in css.splitlines() if ln.strip())
         return f"<style>{css}</style>"
 
-    # Compact JS block safely
-    def min_js(m):
-        js = strip_js_comments_safe(m.group(1))
-        return f"<script>{js}</script>"
+    html = re.sub(r'<link\s+rel="stylesheet"\s+href="([^"]+)"\s*/?>', inline_css, html)
 
-    html = re.sub(r"<style>([\s\S]*?)</style>", min_css, html, count=1)
-    html = re.sub(r"<script>([\s\S]*?)</script>", min_js, html, count=1)
+    js_parts = []
+    def collect_js(m):
+        src = m.group(1)
+        js_path = os.path.join(web_dir, src)
+        subprocess.run(["node", "--check", js_path], check=True)
+        with open(js_path, "r", encoding="utf-8") as jf:
+            js_parts.append(strip_js_comments_safe(jf.read()))
+        return ""
+
+    html = re.sub(r'<script\s+src="([^"]+)"></script>\s*', collect_js, html)
+    if not js_parts:
+        raise RuntimeError("No <script src=...> modules found in web/index.html")
+
+    bundled_js = '(()=>{"use strict";\n' + "\n".join(js_parts) + "\n})();"
+    raw_len = (
+        os.path.getsize(SRC_HTML)
+        + sum(os.path.getsize(os.path.join(web_dir, h)) for h in re.findall(r'<link\s+rel="stylesheet"\s+href="([^"]+)"', open(SRC_HTML, encoding="utf-8").read()))
+        + sum(os.path.getsize(os.path.join(web_dir, s)) for s in re.findall(r'<script\s+src="([^"]+)">', open(SRC_HTML, encoding="utf-8").read()))
+    )
+    html = html.replace("</body>", f"<script>{bundled_js}</script>\n</body>", 1)
     lines = [ln.strip() for ln in html.splitlines() if ln.strip()]
-    return "\n".join(lines)
+    return "\n".join(lines), raw_len
 
 
 def verify_js_syntax(html: str) -> None:
@@ -102,10 +121,10 @@ def main() -> None:
     with open(SRC_HTML, "r", encoding="utf-8") as f:
         raw_html = f.read()
 
-    minified = light_minify_html(raw_html)
+    minified, total_raw_len = resolve_and_minify(raw_html)
     verify_js_syntax(minified)
 
-    raw_bytes = raw_html.encode("utf-8")
+    raw_bytes = total_raw_len
     min_bytes = minified.encode("utf-8")
     gz_bytes = gzip.compress(min_bytes, compresslevel=9, mtime=0)
 
@@ -116,7 +135,7 @@ def main() -> None:
     with open(OUT_HDR, "w", encoding="utf-8") as out:
         out.write("#pragma once\n")
         out.write("#include <pgmspace.h>\n\n")
-        out.write(f"// Raw: {len(raw_bytes)} B | Minified: {len(min_bytes)} B | Gzip-9: {len(gz_bytes)} B\n")
+        out.write(f"// Raw: {raw_bytes} B | Minified: {len(min_bytes)} B | Gzip-9: {len(gz_bytes)} B\n")
         out.write(f"const size_t GAME_HTML_GZ_LEN = {len(gz_bytes)};\n")
         out.write("const uint8_t GAME_HTML_GZ[] PROGMEM = {\n")
         for off in range(0, len(gz_bytes), 16):
@@ -127,7 +146,7 @@ def main() -> None:
         out.write("};\n")
 
     print(
-        f"Packed successfully: raw={len(raw_bytes)}B -> min={len(min_bytes)}B -> gz={len(gz_bytes)}B "
+        f"Packed successfully: raw={raw_bytes}B -> min={len(min_bytes)}B -> gz={len(gz_bytes)}B "
         f"({len(gz_bytes)/1024:.2f} KB) -> {OUT_HDR}"
     )
 

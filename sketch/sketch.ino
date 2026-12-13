@@ -3,6 +3,7 @@
 #include <DNSServer.h>
 #include <EEPROM.h>
 #include <LittleFS.h>
+#include <Hash.h>
 #include <math.h>
 extern "C" {
 #include <user_interface.h>
@@ -15,9 +16,11 @@ const IPAddress AP_IP(192, 168, 4, 1);
 const IPAddress AP_NETMASK(255, 255, 255, 0);
 const uint8_t DNS_PORT = 53;
 const uint16_t SSE_PORT = 81;
+const uint16_t WS_PORT = 82;
 const uint32_t SAVE_MAGIC = 0x53523832UL; // "SR82"
-const uint32_t IDLE_DROP_MS = 180000UL;   // 3 minutes untouched -> 80 MHz
-const uint32_t RENDER_DROP_MS = 8000UL;   // Drop to 80 MHz shortly after page render settles
+const uint32_t IDLE_DROP_MS = 180000UL;   // 3 minutes untouched -> 80 MHz (single-client only)
+const uint32_t RENDER_DROP_MS = 8000UL;   // Drop to 80 MHz after page render settles (single-client only)
+const uint32_t MP_TIMEOUT_MS = 14000UL;   // Free stale WS slot if silent > 14s
 
 // Physical switches (active LOW via INPUT_PULLUP -> GND)
 const uint8_t PIN_W = D3; // GPIO0
@@ -33,10 +36,22 @@ struct SaveData {
   float totalKm;
 };
 
+struct MpSlot {
+  WiFiClient sock;
+  String cid;
+  String role; // "host" (slot 0), "drive" or "pass" (slot 1), "" while choosing
+  bool active;
+  uint32_t lastSeenMs;
+  uint8_t rx[560];
+  uint16_t rxLen;
+};
+
 DNSServer dnsServer;
 ESP8266WebServer server(80);
 WiFiServer hwServer(SSE_PORT);
+WiFiServer wsServer(WS_PORT);
 WiFiClient sseClients[2];
+MpSlot mpSlots[2];
 
 SaveData savedState = {SAVE_MAGIC, 0.0f};
 float lastCommittedKm = 0.0f;
@@ -52,15 +67,17 @@ bool d0Active = false;
 uint32_t d0OffMs = 0;
 bool uploadingNow = false;
 
-// Dynamic CPU power governor (160 MHz active -> 80 MHz battery saver)
+// Dynamic CPU power governor (160 MHz active -> 80 MHz single-client battery saver; NEVER sleeps with 2 players)
 uint8_t cpuMhz = 160;
 uint32_t lastActivityMs = 0;
 uint32_t postRenderAtMs = 0;
 bool pendingRenderDrop = false;
 bool busyTransfer = false;
 
-// Saved user settings JSON persisted in /cfg.txt
+// Shared settings JSON persisted in /cfg.txt (never stores graphics settings)
 String savedCfgJson = "{}";
+String lastMusJson = "";
+uint32_t mp3Rev = 1;
 
 // Physical switches & SSE
 uint8_t rawMask = 0;
@@ -80,6 +97,12 @@ String upPath;
 bool upOk = false;
 bool upOverflow = false;
 
+uint8_t activeSlotCount() {
+  uint8_t c = 0;
+  for (int i = 0; i < 2; i++) if (mpSlots[i].active) c++;
+  return c;
+}
+
 void setCpuMhz(uint8_t mhz) {
   if (cpuMhz == mhz) return;
   system_update_cpu_freq(mhz);
@@ -91,6 +114,10 @@ void markActivity(bool isRenderDone = false) {
   if (cpuMhz != 160) setCpuMhz(160);
   uint32_t now = millis();
   lastActivityMs = now;
+  if (activeSlotCount() >= 2 || WiFi.softAPgetStationNum() >= 2) {
+    pendingRenderDrop = false;
+    return;
+  }
   if (isRenderDone) {
     postRenderAtMs = now;
     pendingRenderDrop = true;
@@ -185,6 +212,377 @@ void handleHwSse() {
   }
 }
 
+/* ==================== WebSocket Multiplayer Relay (Port 82, Max 2 Players) ==================== */
+void b64Enc20(const uint8_t in[20], char out[32]) {
+  static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  int o = 0;
+  for (int i = 0; i < 20; i += 3) {
+    uint32_t v = static_cast<uint32_t>(in[i]) << 16;
+    if (i + 1 < 20) v |= static_cast<uint32_t>(in[i + 1]) << 8;
+    if (i + 2 < 20) v |= static_cast<uint32_t>(in[i + 2]);
+    out[o++] = T[(v >> 18) & 63];
+    out[o++] = T[(v >> 12) & 63];
+    out[o++] = (i + 1 < 20) ? T[(v >> 6) & 63] : '=';
+    out[o++] = (i + 2 < 20) ? T[v & 63] : '=';
+  }
+  out[o] = '\0';
+}
+
+bool wsSendFrame(WiFiClient& c, uint8_t opcode, const char* data, size_t len) {
+  if (!c || !c.connected() || len > 560) return false;
+  uint8_t pkt[564];
+  size_t hLen = 2;
+  pkt[0] = 0x80 | (opcode & 0x0F);
+  if (len < 126) {
+    pkt[1] = static_cast<uint8_t>(len);
+  } else {
+    pkt[1] = 126;
+    pkt[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
+    pkt[3] = static_cast<uint8_t>(len & 0xFF);
+    hLen = 4;
+  }
+  if (len > 0) memcpy(pkt + hLen, data, len);
+  size_t tot = hLen + len;
+  size_t w = c.write(pkt, tot);
+  return w == tot;
+}
+
+bool wsSendStr(WiFiClient& c, const String& s) {
+  return wsSendFrame(c, 0x1, s.c_str(), s.length());
+}
+
+void sendWelcomeTo(int idx) {
+  if (!mpSlots[idx].active) return;
+  int other = 1 - idx;
+  String out;
+  out.reserve(220 + savedCfgJson.length());
+  char buf[160];
+  snprintf(buf, sizeof(buf),
+           "{\"t\":\"welcome\",\"id\":%d,\"role\":\"%s\",\"cnt\":%u,\"peer\":%s,\"peerRole\":\"%s\",\"mp3rev\":%lu,\"cfg\":",
+           idx + 1, mpSlots[idx].role.c_str(), activeSlotCount(),
+           mpSlots[other].active ? "true" : "false",
+           mpSlots[other].active ? mpSlots[other].role.c_str() : "",
+           static_cast<unsigned long>(mp3Rev));
+  out += buf;
+  out += savedCfgJson;
+  out += '}';
+  wsSendStr(mpSlots[idx].sock, out);
+  if (mpSlots[other].active && lastMusJson.length() > 0 && mpSlots[1].role == "pass") {
+    wsSendStr(mpSlots[idx].sock, lastMusJson);
+  }
+}
+
+void sendPeerState(int dstIdx) {
+  if (!mpSlots[dstIdx].active) return;
+  int other = 1 - dstIdx;
+  char buf[112];
+  snprintf(buf, sizeof(buf),
+           "{\"t\":\"peer\",\"present\":%s,\"id\":%d,\"role\":\"%s\"}",
+           mpSlots[other].active ? "true" : "false",
+           other + 1,
+           mpSlots[other].active ? mpSlots[other].role.c_str() : "");
+  wsSendFrame(mpSlots[dstIdx].sock, 0x1, buf, strlen(buf));
+}
+
+void broadcastMp3Sync() {
+  char buf[48];
+  snprintf(buf, sizeof(buf), "{\"t\":\"mp3sync\",\"rev\":%lu}", static_cast<unsigned long>(mp3Rev));
+  for (int i = 0; i < 2; i++) {
+    if (mpSlots[i].active) wsSendFrame(mpSlots[i].sock, 0x1, buf, strlen(buf));
+  }
+}
+
+void dropSlot(int idx) {
+  if (mpSlots[idx].sock) mpSlots[idx].sock.stop();
+  mpSlots[idx].active = false;
+  mpSlots[idx].cid = "";
+  mpSlots[idx].role = "";
+  mpSlots[idx].rxLen = 0;
+
+  if (idx == 0 && mpSlots[1].active) {
+    // Promote surviving Client 2 -> Host (Client 1) cleanly so a passenger isn't stranded
+    mpSlots[0].sock = mpSlots[1].sock;
+    mpSlots[0].cid = mpSlots[1].cid;
+    mpSlots[0].role = "host";
+    mpSlots[0].active = true;
+    mpSlots[0].lastSeenMs = mpSlots[1].lastSeenMs;
+    mpSlots[0].rxLen = mpSlots[1].rxLen;
+    if (mpSlots[1].rxLen > 0) memcpy(mpSlots[0].rx, mpSlots[1].rx, mpSlots[1].rxLen);
+    mpSlots[1].sock = WiFiClient();
+    mpSlots[1].active = false;
+    mpSlots[1].cid = "";
+    mpSlots[1].role = "";
+    mpSlots[1].rxLen = 0;
+    sendWelcomeTo(0);
+  } else if (mpSlots[1 - idx].active) {
+    sendPeerState(1 - idx);
+  }
+}
+
+void parseD0FromCfg(const String& cfg) {
+  int idx = cfg.indexOf("\"d0\":");
+  if (idx >= 0) {
+    long v = strtol(cfg.c_str() + idx + 5, nullptr, 10);
+    if (v >= 10 && v <= 200) d0PulseMs = static_cast<uint16_t>(v);
+  }
+}
+
+void persistSharedCfg(const String& cfg) {
+  if (!cfg.startsWith("{") || !cfg.endsWith("}") || cfg.length() >= 500) return;
+  savedCfgJson = cfg;
+  parseD0FromCfg(savedCfgJson);
+  File cf = LittleFS.open("/cfg.txt", "w");
+  if (cf) {
+    cf.print(savedCfgJson);
+    cf.close();
+  }
+}
+
+String extractJsonField(const String& json, const char* key) {
+  String pat = String("\"") + key + "\":\"";
+  int p = json.indexOf(pat);
+  if (p < 0) return "";
+  p += pat.length();
+  int e = json.indexOf('"', p);
+  if (e < 0) return "";
+  return json.substring(p, e);
+}
+
+void handleWsPayload(int idx, const char* msg, size_t len) {
+  mpSlots[idx].lastSeenMs = millis();
+  if (len == 0) return;
+
+  // Fast-path telemetry packet: S,<x>,<y>,<z>,...
+  if (len >= 2 && msg[0] == 'S' && msg[1] == ',') {
+    int other = 1 - idx;
+    if (mpSlots[other].active && mpSlots[other].role != "") {
+      wsSendFrame(mpSlots[other].sock, 0x1, msg, len);
+    }
+    return;
+  }
+
+  // Tiny keepalive ping from browser
+  if (len == 1 && msg[0] == 'P') return;
+
+  String s;
+  s.reserve(len + 1);
+  for (size_t i = 0; i < len; i++) s += msg[i];
+
+  String typ = extractJsonField(s, "t");
+  if (typ == "role") {
+    String role = extractJsonField(s, "role");
+    if (idx == 1 && (role == "drive" || role == "pass")) {
+      mpSlots[1].role = role;
+      sendPeerState(0);
+      sendPeerState(1);
+      if (role == "pass" && lastMusJson.length() > 0) {
+        wsSendStr(mpSlots[1].sock, lastMusJson);
+      }
+      Serial.printf("MP P2 selected role: %s\n", role.c_str());
+    }
+  } else if (typ == "cfg") {
+    int dp = s.indexOf("\"d\":");
+    if (dp >= 0) {
+      int ob = s.indexOf('{', dp);
+      if (ob > dp) {
+        int depth = 0, innerEnd = -1;
+        bool inStr = false;
+        for (int k = ob; k < static_cast<int>(s.length()); k++) {
+          char ch = s[k];
+          if (ch == '"' && (k == 0 || s[k - 1] != '\\')) inStr = !inStr;
+          if (!inStr) {
+            if (ch == '{') depth++;
+            else if (ch == '}' && --depth == 0) { innerEnd = k; break; }
+          }
+        }
+        if (innerEnd > ob) {
+          String inner = s.substring(ob, innerEnd + 1);
+          persistSharedCfg(inner);
+          int other = 1 - idx;
+          if (mpSlots[other].active) wsSendFrame(mpSlots[other].sock, 0x1, msg, len);
+        }
+      }
+    }
+  } else if (typ == "mus") {
+    if (s.length() < 240) lastMusJson = s;
+    int other = 1 - idx;
+    if (mpSlots[other].active) wsSendFrame(mpSlots[other].sock, 0x1, msg, len);
+  }
+}
+
+void acceptWsClient() {
+  WiFiClient inc = wsServer.accept();
+  if (!inc) return;
+  inc.setNoDelay(true);
+
+  String reqLine;
+  String wsKey;
+  uint32_t t0 = millis();
+  while (inc.connected() && (millis() - t0 < 85)) {
+    if (!inc.available()) {
+      delay(1);
+      continue;
+    }
+    String line = inc.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0) break;
+    if (reqLine.length() == 0) reqLine = line;
+    if (line.startsWith("Sec-WebSocket-Key:") || line.startsWith("sec-websocket-key:")) {
+      wsKey = line.substring(18);
+      wsKey.trim();
+    }
+  }
+
+  if (wsKey.length() == 0) {
+    inc.stop();
+    return;
+  }
+
+  String cid;
+  int cp = reqLine.indexOf("cid=");
+  if (cp >= 0) {
+    cp += 4;
+    int ce = cp;
+    while (ce < static_cast<int>(reqLine.length()) &&
+           reqLine[ce] != ' ' && reqLine[ce] != '&' && reqLine[ce] != '\r') {
+      ce++;
+    }
+    cid = reqLine.substring(cp, ce);
+  }
+
+  uint8_t hash[20];
+  sha1(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", hash);
+  char acceptB64[32];
+  b64Enc20(hash, acceptB64);
+
+  inc.print(F("HTTP/1.1 101 Switching Protocols\r\n"
+              "Upgrade: websocket\r\n"
+              "Connection: Upgrade\r\n"
+              "Sec-WebSocket-Accept: "));
+  inc.print(acceptB64);
+  inc.print(F("\r\n\r\n"));
+
+  // Prune any dead or silent sockets before checking capacity
+  uint32_t now = millis();
+  for (int i = 0; i < 2; i++) {
+    if (mpSlots[i].active && (!mpSlots[i].sock.connected() || (now - mpSlots[i].lastSeenMs > MP_TIMEOUT_MS))) {
+      dropSlot(i);
+    }
+  }
+
+  int target = -1;
+  if (cid.length() > 0) {
+    for (int i = 0; i < 2; i++) {
+      if (mpSlots[i].active && mpSlots[i].cid == cid) {
+        target = i;
+        break;
+      }
+    }
+  }
+  if (target < 0) {
+    for (int i = 0; i < 2; i++) {
+      if (!mpSlots[i].active) {
+        target = i;
+        break;
+      }
+    }
+  }
+
+  if (target < 0) {
+    // Enforce strict 2-player maximum: notify 3rd client "Not Available" and disconnect
+    static const char* FULL_JSON = "{\"t\":\"full\",\"msg\":\"Not Available: 2 Players Already Connected\"}";
+    wsSendFrame(inc, 0x1, FULL_JSON, strlen(FULL_JSON));
+    wsSendFrame(inc, 0x8, "", 0);
+    inc.flush();
+    inc.stop();
+    Serial.println(F("MP rejected 3rd client (Room Full 2/2)"));
+    return;
+  }
+
+  bool isReconnect = mpSlots[target].active;
+  if (mpSlots[target].sock) mpSlots[target].sock.stop();
+  mpSlots[target].sock = inc;
+  mpSlots[target].cid = cid.length() ? cid : String(millis());
+  if (!isReconnect) mpSlots[target].role = (target == 0) ? "host" : "";
+  mpSlots[target].active = true;
+  mpSlots[target].lastSeenMs = now;
+  mpSlots[target].rxLen = 0;
+
+  markActivity(false);
+  sendWelcomeTo(target);
+  sendPeerState(1 - target);
+  Serial.printf("MP client joined P%d (active=%u, cpu=%uMHz)\n", target + 1, activeSlotCount(), cpuMhz);
+}
+
+void readWsSlot(int idx) {
+  MpSlot& sl = mpSlots[idx];
+  if (!sl.active) return;
+
+  if (!sl.sock.connected() || (millis() - sl.lastSeenMs > MP_TIMEOUT_MS)) {
+    Serial.printf("MP P%d disconnected\n", idx + 1);
+    dropSlot(idx);
+    return;
+  }
+
+  while (sl.sock.available() && sl.rxLen < sizeof(sl.rx)) {
+    int c = sl.sock.read();
+    if (c < 0) break;
+    sl.rx[sl.rxLen++] = static_cast<uint8_t>(c);
+  }
+
+  while (sl.rxLen >= 2) {
+    uint8_t op = sl.rx[0] & 0x0F;
+    uint8_t b1 = sl.rx[1];
+    bool masked = (b1 & 0x80) != 0;
+    uint16_t payLen = b1 & 0x7F;
+    uint16_t hdrLen = 2;
+
+    if (payLen == 126) {
+      if (sl.rxLen < 4) break;
+      payLen = (static_cast<uint16_t>(sl.rx[2]) << 8) | sl.rx[3];
+      hdrLen = 4;
+    } else if (payLen == 127) {
+      dropSlot(idx);
+      return;
+    }
+
+    if (payLen > 520) {
+      dropSlot(idx);
+      return;
+    }
+
+    uint16_t tot = hdrLen + (masked ? 4 : 0) + payLen;
+    if (sl.rxLen < tot) break;
+
+    if (masked) {
+      const uint8_t* m = sl.rx + hdrLen;
+      uint8_t* p = sl.rx + hdrLen + 4;
+      for (uint16_t i = 0; i < payLen; i++) p[i] ^= m[i & 3];
+    }
+
+    const char* payPtr = reinterpret_cast<const char*>(sl.rx + hdrLen + (masked ? 4 : 0));
+    if (op == 0x8) {
+      dropSlot(idx);
+      return;
+    } else if (op == 0x9) {
+      wsSendFrame(sl.sock, 0xA, payPtr, payLen);
+      sl.lastSeenMs = millis();
+    } else if (op == 0x1 || op == 0x0) {
+      handleWsPayload(idx, payPtr, payLen);
+    }
+
+    if (tot < sl.rxLen) {
+      memmove(sl.rx, sl.rx + tot, sl.rxLen - tot);
+    }
+    sl.rxLen -= tot;
+  }
+}
+
+void handleMpWs() {
+  acceptWsClient();
+  for (int i = 0; i < 2; i++) readWsSlot(i);
+}
+
 void loadSavedState() {
   EEPROM.begin(64);
   SaveData tmp;
@@ -197,14 +595,6 @@ void loadSavedState() {
     savedState.totalKm = 0.0f;
     EEPROM.put(0, savedState);
     EEPROM.commit();
-  }
-}
-
-void parseD0FromCfg(const String& cfg) {
-  int idx = cfg.indexOf("\"d0\":");
-  if (idx >= 0) {
-    long v = strtol(cfg.c_str() + idx + 5, nullptr, 10);
-    if (v >= 10 && v <= 200) d0PulseMs = static_cast<uint16_t>(v);
   }
 }
 
@@ -221,7 +611,7 @@ void initFs() {
     if (cf) {
       String txt = cf.readString();
       txt.trim();
-      if (txt.startsWith("{") && txt.endsWith("}") && txt.length() < 600) {
+      if (txt.startsWith("{") && txt.endsWith("}") && txt.length() < 500) {
         savedCfgJson = txt;
         parseD0FromCfg(savedCfgJson);
       }
@@ -275,8 +665,7 @@ void serveGame() {
   markActivity(true);
   digitalWrite(LED_BUILTIN, LOW);
   server.sendHeader("Content-Encoding", "gzip");
-  server.sendHeader("Vary", "Accept-Encoding");
-  server.sendHeader("Cache-Control", "public, max-age=300");
+  server.sendHeader("Cache-Control", "no-store");
   server.send_P(200, PSTR("text/html; charset=utf-8"), reinterpret_cast<PGM_P>(GAME_HTML_GZ), GAME_HTML_GZ_LEN);
   digitalWrite(LED_BUILTIN, HIGH);
 }
@@ -290,12 +679,13 @@ void handlePortalRedirect() {
 void handleApiInfo() {
   markActivity(pendingRenderDrop);
   String out;
-  out.reserve(320 + savedCfgJson.length());
-  char buf[224];
+  out.reserve(340 + savedCfgJson.length());
+  char buf[240];
   snprintf(
       buf, sizeof(buf),
-      "{\"ssid\":\"%s\",\"ip\":\"192.168.4.1\",\"chip\":\"%06X\",\"heap\":%u,\"clients\":%u,\"km\":%.2f,\"gz\":%u,\"m\":%u,\"cpu\":%u,\"d0\":%u,\"cfg\":",
+      "{\"ssid\":\"%s\",\"ip\":\"192.168.4.1\",\"chip\":\"%06X\",\"heap\":%u,\"clients\":%u,\"mp\":%u,\"mp3rev\":%lu,\"km\":%.2f,\"gz\":%u,\"m\":%u,\"cpu\":%u,\"d0\":%u,\"cfg\":",
       AP_SSID, ESP.getChipId(), ESP.getFreeHeap(), WiFi.softAPgetStationNum(),
+      activeSlotCount(), static_cast<unsigned long>(mp3Rev),
       savedState.totalKm, static_cast<unsigned>(GAME_HTML_GZ_LEN), stableMask, cpuMhz, d0PulseMs);
   out += buf;
   out += savedCfgJson;
@@ -315,13 +705,12 @@ void handleApiCfgPost() {
   if (server.hasArg("d")) {
     String body = server.arg("d");
     body.trim();
-    if (body.startsWith("{") && body.endsWith("}") && body.length() < 600) {
-      savedCfgJson = body;
-      parseD0FromCfg(savedCfgJson);
-      File cf = LittleFS.open("/cfg.txt", "w");
-      if (cf) {
-        cf.print(savedCfgJson);
-        cf.close();
+    if (body.startsWith("{") && body.endsWith("}") && body.length() < 500) {
+      persistSharedCfg(body);
+      // Relay HTTP-saved shared settings to active peers as well
+      String wsMsg = String("{\"t\":\"cfg\",\"d\":") + savedCfgJson + "}";
+      for (int i = 0; i < 2; i++) {
+        if (mpSlots[i].active) wsSendStr(mpSlots[i].sock, wsMsg);
       }
     }
   }
@@ -394,6 +783,8 @@ void handleMp3List() {
   json += String(static_cast<unsigned long>(freeB));
   json += ",\"cpu\":";
   json += String(cpuMhz);
+  json += ",\"rev\":";
+  json += String(static_cast<unsigned long>(mp3Rev));
   json += ",\"tracks\":[";
 
   for (int i = 0; i < count; i++) {
@@ -435,7 +826,7 @@ void handleMp3UploadChunk() {
 
     FSInfo info;
     LittleFS.info(info);
-    size_t reserve = 16384; // Keep 16 KB headroom for LittleFS metadata & /cfg.txt
+    size_t reserve = 16384;
     upFreeBudget = (info.totalBytes > info.usedBytes + reserve)
                        ? (info.totalBytes - info.usedBytes - reserve)
                        : 0;
@@ -451,6 +842,7 @@ void handleMp3UploadChunk() {
   } else if (up.status == UPLOAD_FILE_WRITE) {
     markActivity(false);
     digitalWrite(PIN_LED_D8, ((millis() / 85) & 1) ? HIGH : LOW);
+    handleMpWs();
     yield();
     if (!upOk || upOverflow) return;
     if (upBytes + up.currentSize > upFreeBudget) {
@@ -479,6 +871,7 @@ void handleMp3UploadChunk() {
         mf.print(upOrigName);
         mf.close();
       }
+      mp3Rev++;
     } else {
       if (upPath.length()) LittleFS.remove(upPath);
     }
@@ -510,6 +903,7 @@ void handleMp3UploadDone() {
     server.send(400, "application/json", "{\"ok\":false,\"err\":\"Upload failed\"}");
     return;
   }
+  broadcastMp3Sync();
   char msg[160];
   snprintf(msg, sizeof(msg),
            "{\"ok\":true,\"id\":%u,\"size\":%u,\"used\":%u,\"total\":%u,\"free\":%u}",
@@ -527,6 +921,8 @@ void handleMp3Delete() {
   }
   LittleFS.remove("/m/t_" + String(id) + ".mp3");
   LittleFS.remove("/m/t_" + String(id) + ".txt");
+  mp3Rev++;
+  broadcastMp3Sync();
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -546,6 +942,9 @@ void handleMp3Clear() {
     LittleFS.remove("/m/t_" + String(ids[i]) + ".txt");
     yield();
   }
+  mp3Rev++;
+  lastMusJson = "";
+  broadcastMp3Sync();
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -626,6 +1025,7 @@ void handleMp3Play() {
       } else {
         if (millis() - stallStart > 3500) break;
         handleHwSse();
+        handleMpWs();
         dnsServer.processNextRequest();
         yield();
         delay(1);
@@ -635,6 +1035,7 @@ void handleMp3Play() {
     remaining -= sent;
     lastActivityMs = millis();
     handleHwSse();
+    handleMpWs();
     yield();
   }
 
@@ -671,7 +1072,7 @@ void setup() {
   Serial.begin(115200);
   delay(100);
   Serial.println();
-  Serial.println(F("=== SlowRoads ESP8266 NodeMCU 12E (3MB LittleFS + MP3 + LEDs + Cfg) ==="));
+  Serial.println(F("=== SlowRoads ESP8266 NodeMCU 12E (3MB LittleFS + MP3 + 2P WS + LEDs) ==="));
 
   loadSavedState();
   initFs();
@@ -713,13 +1114,15 @@ void setup() {
   server.begin();
   hwServer.begin();
   hwServer.setNoDelay(true);
+  wsServer.begin();
+  wsServer.setNoDelay(true);
 
   lastActivityMs = millis();
 
   Serial.printf("AP Started: %s (%s)\n", AP_SSID, apOk ? "OK" : "FAIL");
   Serial.print(F("Open in browser: http://"));
   Serial.println(WiFi.softAPIP());
-  Serial.printf("Switches: D3=W, D2=A, D1=D | LEDs: D0=%ums pulse, D8=MP3 upload\n", d0PulseMs);
+  Serial.printf("Switches: D3=W, D2=A, D1=D | LEDs: D0=%ums pulse, D8=MP3 upload | WS Port: %u\n", d0PulseMs, WS_PORT);
   Serial.printf("Embedded game: %u B (gzip) | Free heap: %u B | CPU: %u MHz\n",
                 static_cast<unsigned>(GAME_HTML_GZ_LEN), ESP.getFreeHeap(), cpuMhz);
 
@@ -730,19 +1133,25 @@ void loop() {
   dnsServer.processNextRequest();
   server.handleClient();
   handleHwSse();
+  handleMpWs();
 
   uint32_t now = millis();
   uint8_t clients = WiFi.softAPgetStationNum();
+  uint8_t mpCnt = activeSlotCount();
   if (clients != lastClients && (now - lastStatusMs > 500)) {
     lastClients = clients;
     lastStatusMs = now;
     if (clients > 0) markActivity(false);
-    Serial.printf("Connected stations: %u | Free heap: %u B | CPU: %u MHz\n",
-                  clients, ESP.getFreeHeap(), cpuMhz);
+    Serial.printf("Connected stations: %u | MP players: %u | Free heap: %u B | CPU: %u MHz\n",
+                  clients, mpCnt, ESP.getFreeHeap(), cpuMhz);
   }
 
-  // Power-saving CPU governor (160 MHz -> 80 MHz after render or 3 min idle)
-  if (!busyTransfer && cpuMhz == 160) {
+  // Power-saving CPU governor: NEVER sleep while 2 clients are connected!
+  if (mpCnt >= 2 || clients >= 2) {
+    if (cpuMhz != 160) setCpuMhz(160);
+    lastActivityMs = now;
+    pendingRenderDrop = false;
+  } else if (!busyTransfer && !uploadingNow && cpuMhz == 160) {
     if (pendingRenderDrop && (now - postRenderAtMs >= RENDER_DROP_MS)) {
       pendingRenderDrop = false;
       setCpuMhz(80);
@@ -751,7 +1160,7 @@ void loop() {
     }
   }
 
-  uint32_t period = clients > 0 ? 700 : 2400;
+  uint32_t period = mpCnt >= 2 ? 320 : (clients > 0 ? 700 : 2400);
   if (!ledPulseOn && (now - lastLedMs >= period)) {
     lastLedMs = now;
     ledPulseOn = true;

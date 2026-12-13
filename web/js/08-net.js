@@ -1,0 +1,227 @@
+/* ==================== Split Configs (Graphics Local Only vs Shared Multiplayer/ESP) ==================== */
+const LOCAL_CFG_KEYS=["qual","drawRad","tone","fxLevel","shadowsOn","baseFov","steerSens","touchOn","spaceMode","mpMode","mpVol","muted","camIdx","carIdx","paintIdx"];
+const SHARED_CFG_KEYS=["seed","biomeIdx","weatherIdx","driveSide","obsCol","d0","lightsManual"];
+let cfgTmr=0;
+function pickKeys(keys){const o={}; keys.forEach(k=>o[k]=S[k]); return o;}
+function saveLocalCfg(){
+  try{localStorage.setItem("sr_local_cfg",JSON.stringify(pickKeys(LOCAL_CFG_KEYS)));}catch(_){}
+}
+function saveSharedCfg(){
+  const o=pickKeys(SHARED_CFG_KEYS), txt=JSON.stringify(o);
+  try{localStorage.setItem("sr_shared_cfg",txt);}catch(_){}
+  if(mpNet.ws && mpNet.ws.readyState===1){
+    try{mpNet.ws.send(JSON.stringify({t:"cfg",d:o}));}catch(_){}
+  }
+  if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
+  clearTimeout(cfgTmr);
+  cfgTmr=setTimeout(()=>{
+    fetch("/api/cfg",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"d="+encodeURIComponent(txt)+"&d0="+S.d0}).catch(()=>{});
+  },350);
+}
+
+function applyLocalCfg(c,isBoot){
+  if(!c||typeof c!=="object")return;
+  const prevCar=S.carIdx, prevPt=S.paintIdx, prevQ=S.qual;
+  if(typeof c.carIdx==="number") S.carIdx=((c.carIdx|0)%CAR_DEFS.length+CAR_DEFS.length)%CAR_DEFS.length;
+  if(typeof c.paintIdx==="number") S.paintIdx=((c.paintIdx|0)%CAR_PAINTS.length+CAR_PAINTS.length)%CAR_PAINTS.length;
+  if(typeof c.camIdx==="number") S.camIdx=((c.camIdx|0)%CAM_NAMES.length+CAM_NAMES.length)%CAM_NAMES.length;
+  if(typeof c.muted==="boolean") S.muted=c.muted;
+  if(typeof c.qual==="number") S.qual=clamp(c.qual|0,0,2);
+  if(typeof c.drawRad==="number") S.drawRad=clamp(c.drawRad|0,2,4);
+  if(typeof c.tone==="number") S.tone=clamp(c.tone|0,0,3);
+  if(typeof c.fxLevel==="number") S.fxLevel=clamp(c.fxLevel|0,0,2);
+  if(typeof c.shadowsOn==="number") S.shadowsOn=c.shadowsOn?1:0;
+  if(typeof c.baseFov==="number") S.baseFov=clamp(c.baseFov,50,84);
+  if(typeof c.steerSens==="number") S.steerSens=clamp(c.steerSens,0.6,1.6);
+  let touchManual=null;
+  try{touchManual=localStorage.getItem("sr_touch_manual");}catch(_){}
+  if(typeof c.touchOn==="boolean" && (!isAndroid||touchManual)) S.touchOn=c.touchOn;
+  if(c.spaceMode==="auto"||c.spaceMode==="music"||c.spaceMode==="brake") S.spaceMode=c.spaceMode;
+  if(typeof c.mpMode==="number") S.mpMode=clamp(c.mpMode|0,0,3);
+  if(typeof c.mpVol==="number") S.mpVol=clamp(c.mpVol,0,1);
+  saveLocalCfg();
+
+  elCamChip.textContent=CAM_NAMES[S.camIdx];
+  document.getElementById("btnCam").innerHTML=CAM_NAMES[S.camIdx]+' <span class="kbd">C</span>';
+  document.getElementById("btnMute").classList.toggle("on",!S.muted);
+  setSeg("segQual","q",S.qual); setSeg("segRange","r",S.drawRad);
+  setSeg("segTone","t",S.tone); setSeg("segFx","f",S.fxLevel);
+  setSeg("segShad","s",S.shadowsOn); setSeg("segTouch","t",S.touchOn?"on":"off");
+  setSeg("segSpace","sp",S.spaceMode); setSeg("segMpMode","m",S.mpMode);
+  document.getElementById("rngFov").value=S.baseFov;
+  document.getElementById("rngSteer").value=S.steerSens;
+  document.getElementById("rngVol").value=S.mpVol;
+  mp.mode=S.mpMode;
+  if(mp.audio){mp.audio.volume=S.mpVol;mp.audio.loop=(mp.mode===3);}
+  elMpMode.textContent=MODE_SHORT[mp.mode];
+  elMpModeLbl.textContent=MODE_NAMES[mp.mode];
+
+  if(!isBoot){
+    if(prevQ!==S.qual)resize();
+    if(prevCar!==S.carIdx||prevPt!==S.paintIdx)buildVehicleMeshes();
+    syncDrawer();
+  }
+}
+
+function applySharedCfg(c,isBoot){
+  if(!c||typeof c!=="object")return;
+  const prevSeed=S.seed, prevB=S.biomeIdx, prevW=S.weatherIdx, prevSide=S.driveSide;
+  if(typeof c.seed==="number" && c.seed>=1 && c.seed<999999) S.seed=c.seed|0;
+  if(typeof c.biomeIdx==="number") S.biomeIdx=((c.biomeIdx|0)%BIOMES.length+BIOMES.length)%BIOMES.length;
+  if(typeof c.weatherIdx==="number") S.weatherIdx=((c.weatherIdx|0)%WEATHERS.length+WEATHERS.length)%WEATHERS.length;
+  if(typeof c.driveSide==="number") S.driveSide=c.driveSide?1:0;
+  if(typeof c.obsCol==="boolean") S.obsCol=c.obsCol;
+  if(typeof c.lightsManual==="boolean"||c.lightsManual===null) S.lightsManual=c.lightsManual;
+  if(typeof c.d0==="number") S.d0=clamp(c.d0|0,10,200);
+  try{localStorage.setItem("sr_shared_cfg",JSON.stringify(pickKeys(SHARED_CFG_KEYS)));}catch(_){}
+
+  elBiome.textContent=BIOMES[S.biomeIdx].name;
+  elWeather.textContent=WEATHERS[S.weatherIdx].name;
+  setSeg("segSide","s",S.driveSide);
+  setSeg("segCol","c",S.obsCol?1:0);
+  document.getElementById("rngD0").value=S.d0;
+  document.getElementById("d0Val").textContent=S.d0;
+
+  if(!isBoot){
+    if(prevSeed!==S.seed){initWorld(S.seed);}
+    else if(prevB!==S.biomeIdx){rebuildTerrainOnly();}
+    if(prevW!==S.weatherIdx){for(const cl of cloudChunks.values())delBuf(cl);cloudChunks.clear();}
+    if(prevSide!==S.driveSide){buildVehicleMeshes();if(!isPassenger())resetToRoad();}
+    syncDrawer();
+  }
+}
+
+/* ==================== WebSocket Multiplayer Client (Port 82) ==================== */
+function sendCarState(){
+  if(!mpNet.ws||mpNet.ws.readyState!==1)return;
+  if(mpNet.role!=="host"&&mpNet.role!=="drive"){
+    const now=performance.now();
+    if(now-mpNet.lastTx>2000){mpNet.lastTx=now;try{mpNet.ws.send("P");}catch(_){}}
+    return;
+  }
+  const now=performance.now();
+  if(!mpNet.peerPresent){
+    if(now-mpNet.lastTx>2000){mpNet.lastTx=now;try{mpNet.ws.send("P");}catch(_){}}
+    return;
+  }
+  if(now-mpNet.lastTx<60)return;
+  mpNet.lastTx=now;
+  const lOn=(S.lightsManual!==null?S.lightsManual:!!(BIOMES[S.biomeIdx].lights||WEATHERS[S.weatherIdx].rain))?1:0;
+  const pkt="S,"+car.x.toFixed(2)+","+car.y.toFixed(2)+","+car.z.toFixed(2)+","+car.yaw.toFixed(3)+","+
+    car.vx.toFixed(2)+","+car.vz.toFixed(2)+","+car.pitch.toFixed(3)+","+car.roll.toFixed(3)+","+
+    car.steer.toFixed(3)+","+(brakingNow?1:0)+","+lOn+","+S.carIdx+","+S.paintIdx+","+car.speed.toFixed(2);
+  try{mpNet.ws.send(pkt);}catch(_){}
+}
+
+let wsReconnTmr=0;
+function connectMpWs(){
+  if(typeof location==="undefined"||!location.protocol.startsWith("http")||typeof WebSocket==="undefined")return;
+  if(mpNet.rejected)return;
+  if(mpNet.ws && (mpNet.ws.readyState===0||mpNet.ws.readyState===1))return;
+  try{
+    const ws=new WebSocket("ws://"+location.hostname+":82/?cid="+encodeURIComponent(mpNet.cid));
+    mpNet.ws=ws;
+    ws.onmessage=ev=>{
+      const msg=String(ev.data||"");
+      if(msg.startsWith("S,")){
+        const p=msg.split(",");
+        if(p.length>=15){
+          const first=!peer.active||peer.recvAt===0;
+          peer.active=true;
+          peer.tx=+p[1]; peer.ty=+p[2]; peer.tz=+p[3]; peer.tyaw=+p[4];
+          peer.tvx=+p[5]; peer.tvz=+p[6]; peer.tpitch=+p[7]; peer.troll=+p[8];
+          peer.tsteer=+p[9]; peer.brk=+p[10]|0; peer.lgt=+p[11]|0;
+          const nc=+p[12]|0, npt=+p[13]|0;
+          peer.tspd=+p[14]; peer.recvAt=performance.now();
+          if(first){
+            peer.x=peer.tx; peer.y=peer.ty; peer.z=peer.tz; peer.yaw=peer.tyaw;
+            peer.vx=peer.tvx; peer.vz=peer.tvz; peer.pitch=peer.tpitch; peer.roll=peer.troll;
+            peer.steer=peer.tsteer; peer.spd=peer.tspd;
+          }
+          if(nc!==peer.carIdx||npt!==peer.paintIdx){
+            peer.carIdx=nc; peer.paintIdx=npt;
+            if(isPassenger())buildVehicleMeshes();
+          }else{peer.carIdx=nc; peer.paintIdx=npt;}
+          if(mpNet.pendingSpawn && mpNet.role==="drive"){
+            mpNet.pendingSpawn=false;
+            spawnNearPeer();
+          }
+        }
+        return;
+      }
+      let d=null;
+      try{d=JSON.parse(msg);}catch(_){return;}
+      if(!d||!d.t)return;
+      if(d.t==="full"){
+        mpNet.rejected=true;
+        elRoleDlg.classList.remove("show");
+        elFullDlg.classList.add("show");
+        try{ws.close();}catch(_){}
+        return;
+      }
+      if(d.t==="welcome"){
+        mpNet.id=d.id|0; mpNet.role=d.role||"";
+        mpNet.peerPresent=!!d.peer; mpNet.peerRole=d.peerRole||"";
+        if(d.cfg && typeof d.cfg==="object" && Object.keys(d.cfg).length>0) applySharedCfg(d.cfg,false);
+        if(mpNet.id===2 && !mpNet.role){elRoleDlg.classList.add("show");}
+        else{elRoleDlg.classList.remove("show");}
+        syncDrawer(); syncMpUi();
+      }else if(d.t==="peer"){
+        const wasPass=isPassenger();
+        mpNet.peerPresent=!!d.present; mpNet.peerRole=d.role||"";
+        if(!mpNet.peerPresent){peer.active=false;peer.recvAt=0;}
+        else{
+          mpNet.lastTx=0;sendCarState();
+          if(mpNet.id===1 && mpNet.peerRole==="pass" && mp.idx>=0) sendMusicSync();
+        }
+        if(wasPass && !isPassenger())buildVehicleMeshes();
+        syncMpUi();
+      }else if(d.t==="cfg" && d.d){
+        applySharedCfg(d.d,false);
+      }else if(d.t==="mus"){
+        applyRemoteMusic(d);
+      }else if(d.t==="mp3sync"){
+        fetchMp3List();
+      }
+    };
+    ws.onclose=()=>{
+      if(mpNet.ws===ws)mpNet.ws=null;
+      if(!mpNet.rejected){
+        mpNet.peerPresent=false; peer.active=false;
+        clearTimeout(wsReconnTmr);
+        wsReconnTmr=setTimeout(connectMpWs,2200);
+      }
+    };
+  }catch(_){}
+}
+
+let lastSavedKm=S.totalM/1000;
+function syncEspInfo(){
+  if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
+  fetch("/api/info").then(r=>r.json()).then(d=>{
+    if(d&&typeof d.km==="number"){
+      const srvM=d.km*1000;
+      if(srvM>S.totalM){S.totalM=srvM;localStorage.setItem("sr_total_m",String(S.totalM));}
+      lastSavedKm=S.totalM/1000;
+      let cfgObj=d.cfg;
+      if(typeof cfgObj==="string"){try{cfgObj=JSON.parse(cfgObj);}catch(_){cfgObj=null;}}
+      if(cfgObj && typeof cfgObj==="object" && Object.keys(cfgObj).length>0){
+        applySharedCfg(cfgObj,false);
+      }else if(typeof d.d0==="number"){
+        S.d0=clamp(d.d0|0,10,200);
+        document.getElementById("rngD0").value=S.d0;
+        document.getElementById("d0Val").textContent=S.d0;
+      }
+      document.getElementById("espInfo").textContent=`NodeMCU 12E · Heap ${((d.heap||0)/1024).toFixed(1)}KB · ${d.cpu||160}MHz · Clients ${d.clients||1} · MP ${d.mp||1}/2 · D0 ${S.d0}ms`;
+    }
+  }).catch(()=>{});
+}
+function saveEspProgress(){
+  if(typeof location==="undefined"||!location.protocol.startsWith("http"))return;
+  const km=S.totalM/1000;
+  if(km-lastSavedKm<0.15)return;
+  lastSavedKm=km;
+  fetch("/api/save",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"km="+km.toFixed(2)}).catch(()=>{});
+}
+setInterval(saveEspProgress,20000);
+
