@@ -202,5 +202,6 @@ function resetToRoad(){
   cam.z=car.z-nfz*8.5;
   cam.y=car.y+3.2;
   cam.tx=car.x+nfx*7.5; cam.ty=car.y+1.0; cam.tz=car.z+nfz*7.5;
+  if(typeof savePrevPose==="function")savePrevPose();
 }
 

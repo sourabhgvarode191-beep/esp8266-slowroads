@@ -129,18 +129,32 @@ function initWorld(seed){
   clearWorldChunks();
   ensureSpineRange(-180,320);
   elSeed.textContent="#"+seed;
+  const nd0=getNode(0), lo0=laneOffset();
+  car.x=nd0.x+nd0.nx*lo0;
+  car.z=nd0.z+nd0.nz*lo0;
   resetToRoad();
 }
 
 function rebuildTerrainOnly(){
-  const maxK=Math.max(320,posSpine.length?posSpine[posSpine.length-1].k:320);
-  const minK=Math.min(-180,negSpine.length?negSpine[negSpine.length-1].k:-180);
+  const keepS=car.s||0;
+  const keepK=Math.round(keepS/DS);
+  const maxK=Math.max(320,keepK+180,posSpine.length?posSpine[posSpine.length-1].k:320);
+  const minK=Math.min(-180,keepK-180,negSpine.length?negSpine[negSpine.length-1].k:-180);
   posSpine.length=0; negSpine.length=0;
   posFinalK=-1; negFinalK=0;
   clearWorldChunks();
   ensureSpineRange(minK,maxK);
-  car.y=getGroundHeight(car.x,car.z);
-  car.prevGY=car.y;
+  if(!isPassenger()){
+    const nd=getNode(keepK), lo=laneOffset();
+    car.x=nd.x+nd.nx*lo;
+    car.z=nd.z+nd.nz*lo;
+    resetToRoad();
+    if(mpNet.ws && mpNet.ws.readyState===1){mpNet.lastTx=0;sendCarState();}
+  }else{
+    car.y=getGroundHeight(car.x,car.z);
+    car.prevGY=car.y;
+  }
+  if(peer.active)peer.y=getGroundHeight(peer.x,peer.z);
 }
 
 function applyBiome(idx,fromRemote=false){
