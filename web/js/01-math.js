@@ -138,6 +138,14 @@ class MeshBuf{
     d[o+18]=cx;d[o+19]=cy;d[o+20]=cz;d[o+21]=nx;d[o+22]=ny;d[o+23]=nz;d[o+24]=r;d[o+25]=g;d[o+26]=b;
     this.n+=3;
   }
+  smoothTri(ax,ay,az,anx,any,anz,ar,ag,ab, bx,by,bz,bnx,bny,bnz,br,bg,bb, cx,cy,cz,cnx,cny,cnz,cr,cg,cb){
+    this.ensure(3);
+    const o=this.n*9, d=this.a;
+    d[o]=ax;d[o+1]=ay;d[o+2]=az;d[o+3]=anx;d[o+4]=any;d[o+5]=anz;d[o+6]=ar;d[o+7]=ag;d[o+8]=ab;
+    d[o+9]=bx;d[o+10]=by;d[o+11]=bz;d[o+12]=bnx;d[o+13]=bny;d[o+14]=bnz;d[o+15]=br;d[o+16]=bg;d[o+17]=bb;
+    d[o+18]=cx;d[o+19]=cy;d[o+20]=cz;d[o+21]=cnx;d[o+22]=cny;d[o+23]=cnz;d[o+24]=cr;d[o+25]=cg;d[o+26]=cb;
+    this.n+=3;
+  }
   quad(ax,ay,az,bx,by,bz,cx,cy,cz,dx,dy,dz,r,g,b){
     this.tri(ax,ay,az,bx,by,bz,cx,cy,cz,r,g,b);
     this.tri(ax,ay,az,cx,cy,cz,dx,dy,dz,r,g,b);

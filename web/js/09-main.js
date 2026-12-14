@@ -71,7 +71,7 @@ function learnPeerAi(prev,curr){
   const dt=(curr.senderTs-prev.senderTs)*0.001;
   if(dt<0.015||dt>0.25||Math.abs(prev.speed)<2.5)return;
   const pr=projectToRoad(prev.x,prev.z);
-  if(pr.dist>ROAD_HW+3.0)return;
+  if(pr.dist>roadHW()+3.0)return;
   let hErr=Math.atan2(pr.tx,pr.tz)-prev.yaw;
   while(hErr>Math.PI)hErr-=Math.PI*2;
   while(hErr<-Math.PI)hErr+=Math.PI*2;
@@ -146,7 +146,7 @@ function updatePeer(now,dt){
       let yr=last.yawRate;
       if(Math.abs(pspd)>2.5){
         const pr=projectToRoad(px,pz);
-        if(pr.dist<ROAD_HW+3.0){
+        if(pr.dist<roadHW()+3.0){
           let hErr=Math.atan2(pr.tx,pr.tz)-pyaw;
           while(hErr>Math.PI)hErr-=Math.PI*2;
           while(hErr<-Math.PI)hErr+=Math.PI*2;
@@ -182,7 +182,7 @@ function updatePeer(now,dt){
   peer.vz=Math.cos(peer.yaw)*peer.spd;
 
   const peerDist=Math.hypot(peer.x-car.x,peer.z-car.z);
-  peer.culled=!isPassenger() && (peerDist>S.drawRad*CHUNK_SZ);
+  peer.culled=!isPassenger() && (peerDist>effDrawRad()*CHUNK_SZ);
   if(!peer.culled){
     placePeerOnGround();
     const wRad=peer.carIdx===2?0.42:0.34;
@@ -312,7 +312,7 @@ function stepPhysics(dt){
       if(vAllow<targetSpd)targetSpd=vAllow;
     }
     const cteAbs=Math.abs(pr.signedLat-lo);
-    if(cteAbs>2.8) targetSpd=Math.min(targetSpd, Math.abs(pr.signedLat)<=ROAD_HW?21.0:12.0);
+    if(cteAbs>2.8) targetSpd=Math.min(targetSpd, Math.abs(pr.signedLat)<=roadHW()?21.0:12.0);
     if(car.speed<targetSpd-0.5)throttle=clamp((targetSpd-car.speed)*0.32,0.12,0.85);
     else if(car.speed>targetSpd+0.6){throttle=0;autoBrake=clamp((car.speed-targetSpd)/9.0,0.04,0.80);brakingNow=autoBrake>0.10;}
     else throttle=0.10;
@@ -510,7 +510,7 @@ function _pruneGridChunks(map,ccx,ccz,lim){
 }
 
 function updateChunks(){
-  const ccx=Math.floor(car.x/CHUNK_SZ), ccz=Math.floor(car.z/CHUNK_SZ), rad=S.drawRad;
+  const ccx=Math.floor(car.x/CHUNK_SZ), ccz=Math.floor(car.z/CHUNK_SZ), rad=effDrawRad();
   _pruneGridChunks(terrainChunks,ccx,ccz,rad+1);
   _pruneGridChunks(cloudChunks,ccx,ccz,rad+2);
 
@@ -573,12 +573,12 @@ function render(now){
   updateCam(dt,renPose);
   updateChunks();
 
-  const B=BIOMES[S.biomeIdx], W=WEATHERS[S.weatherIdx], asp=viewW/viewH;
+  const B=BIOMES[S.biomeIdx], W=WEATHERS[S.weatherIdx], asp=viewW/viewH, effR=effDrawRad();
   const spdRatio=clamp(Math.abs(car.speed)/51.67,0,1);
   const baseFov=S.camIdx===1?Math.min(S.baseFov,74):S.baseFov;
   const fov=baseFov+spdRatio*(car.boosting?12:7);
   const fovRad=fov*Math.PI/180;
-  mat4Persp(mProj,fovRad,asp,0.24,1300);
+  mat4Persp(mProj,fovRad,asp,0.24,Math.max(1300,effR*CHUNK_SZ*2.2));
 
   let upX=0, upY=1, upZ=0;
   if(S.camIdx===1){
@@ -654,7 +654,7 @@ function render(now){
   }
 
   partMesh.n=0;
-  const pCol=B.mode===2?_DUST_SNOW:B.mode===1?_DUST_SAND:_DUST_DIRT;
+  const pCol=B.dustCol;
   for(let i=0;i<MAX_PART;i++){
     const p=parts[i];
     if(p.life>0){

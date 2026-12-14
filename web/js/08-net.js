@@ -72,13 +72,28 @@ function sendWeatherReliable(w){
     mpNet.pendingWeatherOut=nw;
   }
 }
+function sendBiomeReliable(b){
+  const nb=((b|0)%BIOMES.length+BIOMES.length)%BIOMES.length;
+  if(mpNet.ws && mpNet.ws.readyState===1){
+    mpNet.pendingBiomeOut=-1;
+    try{mpNet.ws.send(JSON.stringify({t:"biome",b:nb,seq:++mpNet.bSeq}));}catch(_){mpNet.pendingBiomeOut=nb;}
+  }else{
+    mpNet.pendingBiomeOut=nb;
+  }
+}
 
 function applySharedCfg(c,isBoot){
   if(!c||typeof c!=="object")return;
-  const prevSeed=S.seed, prevB=S.biomeIdx, prevSide=S.driveSide;
+  const prevSeed=S.seed, prevSide=S.driveSide;
   if(!isBoot && typeof c.seed==="number" && c.seed>=1 && c.seed<999999) S.seed=c.seed|0;
-  if(typeof c.biomeIdx==="number") S.biomeIdx=((c.biomeIdx|0)%BIOMES.length+BIOMES.length)%BIOMES.length;
-  if(typeof c.weatherIdx==="number") applyWeather(c.weatherIdx,true);
+  if(typeof c.biomeIdx==="number"){
+    if(isBoot){S.biomeIdx=((c.biomeIdx|0)%BIOMES.length+BIOMES.length)%BIOMES.length;}
+    else applyBiome(c.biomeIdx,true);
+  }
+  if(typeof c.weatherIdx==="number"){
+    if(isBoot){S.weatherIdx=((c.weatherIdx|0)%WEATHERS.length+WEATHERS.length)%WEATHERS.length;}
+    else applyWeather(c.weatherIdx,true);
+  }
   if(typeof c.driveSide==="number") S.driveSide=c.driveSide?1:0;
   if(typeof c.obsCol==="boolean") S.obsCol=c.obsCol;
   if(typeof c.lightsManual==="boolean"||c.lightsManual===null) S.lightsManual=c.lightsManual;
@@ -86,6 +101,7 @@ function applySharedCfg(c,isBoot){
   try{localStorage.setItem("sr_shared_cfg",JSON.stringify(pickKeys(SHARED_CFG_KEYS)));}catch(_){}
 
   elBiome.textContent=BIOMES[S.biomeIdx].name;
+  elWeather.textContent=WEATHERS[S.weatherIdx].name;
   setSeg("segSide","s",S.driveSide);
   setSeg("segCol","c",S.obsCol?1:0);
   document.getElementById("rngD0").value=S.d0;
@@ -93,7 +109,6 @@ function applySharedCfg(c,isBoot){
 
   if(!isBoot){
     if(prevSeed!==S.seed){initWorld(S.seed);}
-    else if(prevB!==S.biomeIdx){rebuildTerrainOnly();}
     if(prevSide!==S.driveSide){buildVehicleMeshes();if(!isPassenger())resetToRoad();}
     syncDrawer();
   }
@@ -310,6 +325,7 @@ function connectMpWs(){
       dbgNet.clockInit=false;
       peerBuf.length=0;
       if(typeof mpNet.pendingWeatherOut==="number"&&mpNet.pendingWeatherOut>=0)sendWeatherReliable(mpNet.pendingWeatherOut);
+      if(typeof mpNet.pendingBiomeOut==="number"&&mpNet.pendingBiomeOut>=0)sendBiomeReliable(mpNet.pendingBiomeOut);
       sendPingProbe();
       stopNetTimers();
       wsPingTmr=setInterval(()=>sendPingProbe(0),1000);
@@ -374,20 +390,24 @@ function connectMpWs(){
         if(typeof d.hw==="number"){mpNet.wsHw=true;applyHwMask(d.hw);}
         if(d.cfg && typeof d.cfg==="object" && Object.keys(d.cfg).length>0){
           if(mpNet.id===1 && !mpNet.peerPresent){
-            // Host starts a fresh world seed each session and pushes it + weather to ESP/peer
-            const keepSeed=S.seed, keepW=S.weatherIdx;
+            // Host starts a fresh world seed each session and pushes it + weather + biome to ESP/peer
+            const keepSeed=S.seed, keepW=S.weatherIdx, keepB=S.biomeIdx;
             applySharedCfg(d.cfg,false);
             if(S.seed!==keepSeed){S.seed=keepSeed;initWorld(S.seed);}
             if(S.weatherIdx!==keepW)applyWeather(keepW,true);
+            if(S.biomeIdx!==keepB)applyBiome(keepB,true);
             saveSharedCfg();
             sendWeatherReliable(S.weatherIdx);
+            sendBiomeReliable(S.biomeIdx);
           }else{
             applySharedCfg(d.cfg,false);
             if(typeof d.weatherIdx==="number" && d.weatherIdx>=0) applyWeather(d.weatherIdx,true);
+            if(typeof d.biomeIdx==="number" && d.biomeIdx>=0) applyBiome(d.biomeIdx,true);
           }
         }else{
           if(typeof d.weatherIdx==="number" && d.weatherIdx>=0 && mpNet.id!==1) applyWeather(d.weatherIdx,true);
-          if(mpNet.id===1){saveSharedCfg();sendWeatherReliable(S.weatherIdx);}
+          if(typeof d.biomeIdx==="number" && d.biomeIdx>=0 && mpNet.id!==1) applyBiome(d.biomeIdx,true);
+          if(mpNet.id===1){saveSharedCfg();sendWeatherReliable(S.weatherIdx);sendBiomeReliable(S.biomeIdx);}
         }
         if(mpNet.id===2 && !mpNet.role){elRoleDlg.classList.add("show");}
         else{elRoleDlg.classList.remove("show");}
@@ -398,7 +418,7 @@ function connectMpWs(){
         if(!mpNet.peerPresent){
           peer.active=false; peer.poseInit=false; peer.recvAt=0; peerBuf.length=0; mpNet.rxSeq=-1;
         }else{
-          if(mpNet.id===1){saveSharedCfg();sendWeatherReliable(S.weatherIdx);}
+          if(mpNet.id===1){saveSharedCfg();sendWeatherReliable(S.weatherIdx);sendBiomeReliable(S.biomeIdx);}
           mpNet.lastTx=0;sendCarState();
           if(mpNet.id===1 && mpNet.peerRole==="pass" && mp.idx>=0) sendMusicSync();
         }
@@ -406,6 +426,8 @@ function connectMpWs(){
         syncMpUi();
       }else if(d.t==="weather" && typeof d.w==="number"){
         applyWeather(d.w,true);
+      }else if(d.t==="biome" && typeof d.b==="number"){
+        applyBiome(d.b,true);
       }else if(d.t==="cfg" && d.d){
         applySharedCfg(d.d,false);
       }else if(d.t==="mus"){

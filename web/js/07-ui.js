@@ -143,14 +143,23 @@ function rebuildTerrainOnly(){
   car.prevGY=car.y;
 }
 
-function setBiome(idx){
-  S.biomeIdx=(idx+BIOMES.length)%BIOMES.length;
-  elBiome.textContent=BIOMES[S.biomeIdx].name;
-  rebuildTerrainOnly();
+function applyBiome(idx,fromRemote=false){
+  const next=((idx|0)%BIOMES.length+BIOMES.length)%BIOMES.length;
+  const changed=next!==S.biomeIdx;
+  S.biomeIdx=next;
+  elBiome.textContent=BIOMES[next].name;
+  if(changed)rebuildTerrainOnly();
   syncDrawer();
-  saveSharedCfg();
-  toast("World: "+BIOMES[S.biomeIdx].name);
+  try{localStorage.setItem("sr_shared_cfg",JSON.stringify(pickKeys(SHARED_CFG_KEYS)));}catch(_){}
+  if(!fromRemote){
+    sendBiomeReliable(next);
+    saveSharedCfg();
+    toast("World: "+BIOMES[next].name);
+  }else if(changed){
+    toast("World: "+BIOMES[next].name);
+  }
 }
+function setBiome(idx){applyBiome(idx,false);}
 function cycleBiome(){setBiome(S.biomeIdx+1);}
 
 function applyWeather(idx,fromRemote=false){

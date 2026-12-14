@@ -51,6 +51,8 @@ struct MpSlot {
   bool hasLatestBin;
   bool hasPendingW;
   int8_t pendingW;
+  bool hasPendingB;
+  int8_t pendingB;
   String pendingCfg;
   uint8_t rx[560];
   uint16_t rxLen;
@@ -104,6 +106,7 @@ bool busyTransfer = false;
 // Shared settings JSON persisted in /cfg.txt (never stores graphics settings)
 String savedCfgJson = "{}";
 int8_t savedWeatherIdx = -1;
+int8_t savedBiomeIdx = -1;
 bool dirtyCfgSave = false;
 String lastMusJson = "";
 uint32_t mp3Rev = 1;
@@ -421,13 +424,13 @@ void sendWelcomeTo(int idx) {
   int other = 1 - idx;
   String out;
   out.reserve(240 + savedCfgJson.length());
-  char buf[192];
+  char buf[224];
   snprintf(buf, sizeof(buf),
-           "{\"t\":\"welcome\",\"id\":%d,\"role\":\"%s\",\"cnt\":%u,\"peer\":%s,\"peerRole\":\"%s\",\"hw\":%u,\"mp3rev\":%lu,\"weatherIdx\":%d,\"cfg\":",
+           "{\"t\":\"welcome\",\"id\":%d,\"role\":\"%s\",\"cnt\":%u,\"peer\":%s,\"peerRole\":\"%s\",\"hw\":%u,\"mp3rev\":%lu,\"weatherIdx\":%d,\"biomeIdx\":%d,\"cfg\":",
            idx + 1, mpSlots[idx].role.c_str(), activeSlotCount(),
            mpSlots[other].active ? "true" : "false",
            mpSlots[other].active ? mpSlots[other].role.c_str() : "",
-           stableMask, static_cast<unsigned long>(mp3Rev), static_cast<int>(savedWeatherIdx));
+           stableMask, static_cast<unsigned long>(mp3Rev), static_cast<int>(savedWeatherIdx), static_cast<int>(savedBiomeIdx));
   out += buf;
   out += savedCfgJson;
   out += '}';
@@ -438,6 +441,14 @@ void sendWelcomeTo(int idx) {
     if (!wsSendFrame(mpSlots[idx].sock, 0x1, wbuf, strlen(wbuf), true)) {
       mpSlots[idx].hasPendingW = true;
       mpSlots[idx].pendingW = savedWeatherIdx;
+    }
+  }
+  if (savedBiomeIdx >= 0) {
+    char bbuf[36];
+    snprintf(bbuf, sizeof(bbuf), "{\"t\":\"biome\",\"b\":%d}", static_cast<int>(savedBiomeIdx));
+    if (!wsSendFrame(mpSlots[idx].sock, 0x1, bbuf, strlen(bbuf), true)) {
+      mpSlots[idx].hasPendingB = true;
+      mpSlots[idx].pendingB = savedBiomeIdx;
     }
   }
   if (mpSlots[other].active && lastMusJson.length() > 0 && mpSlots[1].role == "pass") {
@@ -495,6 +506,8 @@ void dropSlot(int idx) {
   mpSlots[idx].latestBinLen = 0;
   mpSlots[idx].hasPendingW = false;
   mpSlots[idx].pendingW = -1;
+  mpSlots[idx].hasPendingB = false;
+  mpSlots[idx].pendingB = -1;
   mpSlots[idx].pendingCfg = "";
   mpSlots[idx].maxAvW = 0;
 
@@ -514,6 +527,8 @@ void dropSlot(int idx) {
     }
     mpSlots[0].hasPendingW = mpSlots[1].hasPendingW;
     mpSlots[0].pendingW = mpSlots[1].pendingW;
+    mpSlots[0].hasPendingB = mpSlots[1].hasPendingB;
+    mpSlots[0].pendingB = mpSlots[1].pendingB;
     mpSlots[0].pendingCfg = mpSlots[1].pendingCfg;
     mpSlots[0].rxLen = mpSlots[1].rxLen;
     if (mpSlots[1].rxLen > 0) memcpy(mpSlots[0].rx, mpSlots[1].rx, mpSlots[1].rxLen);
@@ -527,6 +542,8 @@ void dropSlot(int idx) {
     mpSlots[1].latestBinLen = 0;
     mpSlots[1].hasPendingW = false;
     mpSlots[1].pendingW = -1;
+    mpSlots[1].hasPendingB = false;
+    mpSlots[1].pendingB = -1;
     mpSlots[1].pendingCfg = "";
     mpSlots[1].maxAvW = 0;
     sendWelcomeTo(0);
@@ -546,6 +563,11 @@ void parseD0FromCfg(const String& cfg) {
   if (wi >= 0) {
     long w = strtol(cfg.c_str() + wi + 13, nullptr, 10);
     if (w >= 0 && w <= 4) savedWeatherIdx = static_cast<int8_t>(w);
+  }
+  int bi = cfg.indexOf("\"biomeIdx\":");
+  if (bi >= 0) {
+    long b = strtol(cfg.c_str() + bi + 11, nullptr, 10);
+    if (b >= 0 && b < 16) savedBiomeIdx = static_cast<int8_t>(b);
   }
 }
 
@@ -575,6 +597,18 @@ void sendReliableWeather(int dstIdx, int8_t w) {
     mpSlots[dstIdx].pendingW = w;
   } else {
     mpSlots[dstIdx].hasPendingW = false;
+  }
+}
+
+void sendReliableBiome(int dstIdx, int8_t b) {
+  if (dstIdx < 0 || dstIdx > 1 || !mpSlots[dstIdx].active || b < 0 || b >= 16) return;
+  char bbuf[36];
+  snprintf(bbuf, sizeof(bbuf), "{\"t\":\"biome\",\"b\":%d}", static_cast<int>(b));
+  if (!wsSendFrame(mpSlots[dstIdx].sock, 0x1, bbuf, strlen(bbuf), true)) {
+    mpSlots[dstIdx].hasPendingB = true;
+    mpSlots[dstIdx].pendingB = b;
+  } else {
+    mpSlots[dstIdx].hasPendingB = false;
   }
 }
 
@@ -666,6 +700,22 @@ void handleWsPayload(int idx, const char* msg, size_t len) {
           dirtyCfgSave = true;
         }
         sendReliableWeather(1 - idx, savedWeatherIdx);
+      }
+    }
+  } else if (typ == "biome") {
+    int bp = s.indexOf("\"b\":");
+    if (bp >= 0) {
+      long b = strtol(s.c_str() + bp + 4, nullptr, 10);
+      if (b >= 0 && b < 16) {
+        savedBiomeIdx = static_cast<int8_t>(b);
+        int cbi = savedCfgJson.indexOf("\"biomeIdx\":");
+        if (cbi >= 0) {
+          int ce = cbi + 11;
+          while (ce < static_cast<int>(savedCfgJson.length()) && savedCfgJson[ce] >= '0' && savedCfgJson[ce] <= '9') ce++;
+          savedCfgJson = savedCfgJson.substring(0, cbi + 11) + String(savedBiomeIdx) + savedCfgJson.substring(ce);
+          dirtyCfgSave = true;
+        }
+        sendReliableBiome(1 - idx, savedBiomeIdx);
       }
     }
   } else if (typ == "cfg") {
@@ -798,6 +848,8 @@ void acceptWsClient() {
   mpSlots[target].latestBinLen = 0;
   mpSlots[target].hasPendingW = false;
   mpSlots[target].pendingW = -1;
+  mpSlots[target].hasPendingB = false;
+  mpSlots[target].pendingB = -1;
   mpSlots[target].pendingCfg = "";
   int initAv = mpSlots[target].sock.availableForWrite();
   mpSlots[target].maxAvW = initAv > 0 ? static_cast<uint16_t>(initAv) : 0;
@@ -821,6 +873,13 @@ void flushLatestBin(int idx) {
     snprintf(wbuf, sizeof(wbuf), "{\"t\":\"weather\",\"w\":%d}", static_cast<int>(sl.pendingW));
     if (wsSendFrame(sl.sock, 0x1, wbuf, strlen(wbuf), true)) {
       sl.hasPendingW = false;
+    }
+  }
+  if (sl.hasPendingB && sl.pendingB >= 0) {
+    char bbuf[36];
+    snprintf(bbuf, sizeof(bbuf), "{\"t\":\"biome\",\"b\":%d}", static_cast<int>(sl.pendingB));
+    if (wsSendFrame(sl.sock, 0x1, bbuf, strlen(bbuf), true)) {
+      sl.hasPendingB = false;
     }
   }
   if (!sl.hasLatestBin || sl.latestBinLen == 0) return;

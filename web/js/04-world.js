@@ -1,9 +1,5 @@
 /* ==================== World, Road-First Spine & Unified getGroundHeight ==================== */
 const DS=4.0;
-const ROAD_HW=4.5;
-const SHLD_HW=6.2;
-const FLAT_CORRIDOR=18.0;
-const BLEND_CORRIDOR=68.0;
 const CHUNK_CELLS=20;
 const CELL_SZ=8.0;
 const CHUNK_SZ=CHUNK_CELLS*CELL_SZ;
@@ -28,78 +24,87 @@ function rawTerrainH(x,z){
   const B=BIOMES[S.biomeIdx];
   const n=S.noise;
   const hm=S.trk?S.trk.hillAmpMul:1.0;
-  const wx=x + n.noise(x*0.00055,z*0.00055)*160;
-  const wz=z + n.noise(x*0.00055+19.3,z*0.00055-11.7)*160;
-  const regionScale=(0.75 + 0.50*(n.noise(x*0.00042-7.1,z*0.00042+5.4)*0.5+0.5))*hm;
-  if(B.mode===0){
-    const big=n.fbm(wx*0.0014,wz*0.0014,4);
-    const med=n.fbm(wx*0.0044+13,wz*0.0044-7,3)*0.34;
-    return (big+med)*B.amp*regionScale + 8;
+  const wx=x + n.noise(x*0.00055,z*0.00055)*240;
+  const wz=z + n.noise(x*0.00055+19.3,z*0.00055-11.7)*240;
+  const regionScale=(0.75 + 0.55*(n.noise(x*0.00042-7.1,z*0.00042+5.4)*0.85+0.5))*hm;
+  const mf=B.macroFreq;
+  // Normalize fbm output (~[-0.45,0.45]) up to ~[-1,1] so slopes & heights match B.amp cleanly
+  const macro=n.fbm(wx*mf,wz*mf,3)*2.25;
+  const detail=n.fbm(wx*(mf*3.1)+11.4,wz*(mf*3.1)-8.2,2)*2.25*B.detailAmt;
+  if(B.shape==="flat"){
+    const rim=Math.max(0, n.noise(wx*0.00045+4.2,wz*0.00045-6.1)*2.0-0.45);
+    return (macro*0.55 + detail + rim*rim*1.8)*B.amp*regionScale + 4;
   }
-  if(B.mode===1){
-    const base=n.fbm(wx*0.0013,wz*0.0013,4);
-    const t=base*3.2;
-    const step=Math.floor(t)+smooth(0.12,0.88,t-Math.floor(t));
-    const detail=n.fbm(wx*0.006,wz*0.006,2)*0.14;
-    return (step*0.26+detail)*B.amp*regionScale + 6;
+  if(B.shape==="mesa"){
+    const m=macro*1.65;
+    const fl=Math.floor(m);
+    const st=fl+smooth(0.24,0.76,m-fl);
+    return (st*0.46+detail)*B.amp*regionScale + 6;
   }
-  if(B.mode===2){
-    const r=n.ridged(wx*0.0015,wz*0.0015,4);
-    const v=n.fbm(wx*0.0009+5,wz*0.0009-3,3)*0.42;
-    return (r*1.05+v)*B.amp*regionScale + 10;
+  if(B.shape==="mountain"){
+    const sabs=Math.sqrt(macro*macro+0.06);
+    const ridge=Math.max(0,1.0-sabs*1.12);
+    const massif=ridge*ridge*0.95 + macro*0.30;
+    return (massif+detail)*B.amp*regionScale + 8;
   }
-  if(B.mode===4){ // Highlands rolling ridges & valleys
-    const h1=n.ridged(wx*0.0018+7,wz*0.0018-4,4);
-    const h2=n.fbm(wx*0.0040-2,wz*0.0040+9,3)*0.38;
-    return (h1*0.88+h2)*B.amp*regionScale + 10;
+  if(B.shape==="hilly"){
+    const swell=Math.max(0,macro+0.32);
+    const broad=swell*swell*0.90 - 0.12 + n.fbm(wx*0.0024+7,wz*0.0024-4,2)*0.45;
+    return (broad+detail)*B.amp*regionScale + 8;
   }
-  const coastBias=Math.sin(wx*0.0011+S.phases[0])*12 + n.fbm(wx*0.0013,wz*0.0013,4)*B.amp*regionScale;
-  const shore=n.fbm(wx*0.0040-9,wz*0.0040+11,3)*10;
-  return coastBias+shore-2;
+  if(B.shape==="coast"){
+    const coastBias=Math.sin(wx*0.0009+S.phases[0])*14 + macro*B.amp*regionScale;
+    const shore=n.fbm(wx*0.0028-9,wz*0.0028+11,2)*10;
+    return coastBias+shore-2;
+  }
+  const valley=macro+0.20*(macro*macro-0.2);
+  return (valley+detail)*B.amp*regionScale + 7;
 }
 
 function roadCurvature(s, angle){
-  const p=S.phases, n=S.noise, trk=S.trk;
-  const fm=trk?trk.freqMul:1.0, cm=trk?trk.curvMul:1.0, zl=trk?trk.zoneLen:500;
-  const sw=s*fm + (n?n.fbm(s*0.0013,p[4],2)*150:0);
+  const B=BIOMES[S.biomeIdx], p=S.phases, n=S.noise, trk=S.trk;
+  const fm=(trk?trk.freqMul:1.0)*B.curvFreq, zl=trk?trk.zoneLen:500;
+  const sw=s*B.curvFreq + (n?n.fbm(s*0.0011,p[4],2)*140:0);
   const zt=zoneType(s);
   const localPos=(((sw%zl)+zl)%zl)/zl;
   const zBlend=Math.sin(localPos*Math.PI);
-  const nCurv=n?(n.fbm(s*0.0020*fm,p[0],3)*0.012 + n.noise(s*0.0062*fm,p[2])*0.0075):0;
-  let c=(nCurv + 0.0045*Math.sin(sw*0.0051+p[1]) + 0.0030*Math.cos(sw*0.0129+p[3]))*cm;
+  const nCurv=n?(n.fbm(s*0.0018*fm,p[0],3)*0.011 + n.noise(s*0.0055*fm,p[2])*0.0065):0;
+  const cScale=(B.curvMax/0.020)*(trk?trk.curvMul:1.0);
+  let c=(nCurv + 0.0042*Math.sin(sw*0.0051+p[1]) + 0.0028*Math.cos(sw*0.0129+p[3]))*cScale;
   if(zt===1){
-    c += zBlend*cm*(0.0135*Math.sin(sw*0.023+p[1]) + 0.0075*Math.cos(sw*0.037+p[2]));
+    c += zBlend*B.hairpinAmt*cScale*(0.0135*Math.sin(sw*0.022+p[1]) + 0.0070*Math.cos(sw*0.036+p[2]));
   }else if(zt===2){
-    c += zBlend*cm*(0.010*Math.sin(sw*0.019+p[0]));
+    c += zBlend*(0.5+0.5*B.hairpinAmt)*cScale*(0.009*Math.sin(sw*0.018+p[0]));
   }else if(zt===3){
-    c *= 0.60;
+    c *= 0.55;
   }
   if(Math.abs(angle)>0.92){
     const excess=Math.abs(angle)-0.92;
     c-=Math.sign(angle)*excess*0.048;
   }
-  return clamp(c,-0.024,0.024);
+  return clamp(c,-B.curvMax,B.curvMax);
 }
 
 function roadWantGrade(s, curY, dir){
   const B=BIOMES[S.biomeIdx], n=S.noise, trk=S.trk;
-  const gm=trk?trk.gradeMul:0.85, fm=trk?trk.freqMul:1.0, eo=trk?trk.elevOff:6.0;
-  const minRoadY=B.water?(B.waterY+4.8):2.0;
-  const baseCenter=(B.water?(B.waterY+12.0):13.0)+eo;
-  const maxRoadY=baseCenter+28.0;
+  const gm=trk?trk.gradeMul:0.85, fm=(trk?trk.freqMul:1.0)*B.gradeFreq;
+  const eo=(trk?trk.elevOff:6.0)*clamp(B.amp/45,0.22,1.25);
+  const minRoadY=B.water?(B.waterY+5.4):2.0;
+  const elevSpan=Math.max(4.0, B.amp*0.42);
+  const baseCenter=(B.water?(B.waterY+12.0):(4.0+B.amp*0.22))+eo;
+  const maxRoadY=baseCenter+elevSpan;
   const w1=n?n.fbm(s*0.0009*fm,S.phases[2],3):0;
   const w2=Math.sin(s*0.0020*fm+S.phases[3])*0.85;
   const rawWave=(w1*2.4+w2)*gm;
-  // Pull smoothly away from floor/ceiling in the integration direction `dir` (+1 or -1) well before clamping
-  const floorBand=minRoadY+8.0;
-  const ceilBand=maxRoadY-6.0;
+  const floorBand=minRoadY+Math.min(8.0,elevSpan*0.5);
+  const ceilBand=maxRoadY-Math.min(6.0,elevSpan*0.35);
   const lowPush=(curY<floorBand)?((floorBand-curY)*0.55*dir):0;
   const highPush=(curY>ceilBand)?((curY-ceilBand)*0.35*dir):0;
   const centerPull=-0.015*(curY-baseCenter)*dir;
-  let wg=0.092*Math.tanh(rawWave+lowPush-highPush+centerPull);
+  let wg=B.gradeMax*Math.tanh(rawWave+lowPush-highPush+centerPull);
   if(curY<minRoadY+4.5){
     const urg=clamp((minRoadY+4.5-curY)/3.5,0,1);
-    wg=lerp(wg, 0.092*dir, urg);
+    wg=lerp(wg, B.gradeMax*dir, urg);
   }
   return wg;
 }
@@ -109,9 +114,10 @@ function makeNode(k,x,z,angle,curv,y,grade){
 }
 
 function ensureSpineRange(minK,maxK){
-  const B=BIOMES[S.biomeIdx], eo=S.trk?S.trk.elevOff:6.0;
-  const minRoadY=B.water?(B.waterY+4.8):2.0;
-  const baseCenter=(B.water?(B.waterY+12.0):13.0)+eo;
+  const B=BIOMES[S.biomeIdx], eo=(S.trk?S.trk.elevOff:6.0)*clamp(B.amp/45,0.22,1.25);
+  const minRoadY=B.water?(B.waterY+5.4):2.0;
+  const baseCenter=(B.water?(B.waterY+12.0):(4.0+B.amp*0.22))+eo;
+  const gLim=Math.min(B.gradeMax,0.095);
   const maxDGrade=0.0045; // smooth crest/sag transitions, zero kinks
 
   if(posSpine.length===0){
@@ -130,7 +136,7 @@ function ensureSpineRange(minK,maxK){
     const nz=prev.z+Math.cos(mid)*DS;
     const na=clamp(prev.angle+c*DS,-1.25,1.25);
     let g=clamp(roadWantGrade(nk*DS, prev.y, 1), prev.grade-maxDGrade, prev.grade+maxDGrade);
-    g=clamp(g,-0.095,0.095);
+    g=clamp(g,-gLim,gLim);
     let ny=prev.y+g*DS;
     if(ny<minRoadY){ny=minRoadY;g=Math.max(0,g);}
     posSpine.push(makeNode(nk,nx,nz,na,c,ny,g));
@@ -145,7 +151,7 @@ function ensureSpineRange(minK,maxK){
     const nz=prev.z-Math.cos(mid)*DS;
     const na=clamp(prev.angle-c*DS,-1.25,1.25);
     let g=clamp(roadWantGrade(nk*DS, prev.y, -1), prev.grade-maxDGrade, prev.grade+maxDGrade);
-    g=clamp(g,-0.095,0.095);
+    g=clamp(g,-gLim,gLim);
     let ny=prev.y-g*DS;
     if(ny<minRoadY){ny=minRoadY;g=Math.min(0,g);}
     negSpine.push(makeNode(nk,nx,nz,na,c,ny,g));
@@ -217,58 +223,69 @@ function projectToRoad(wx,wz){
 
 /* ==================== SINGLE Ground Height Source for Road, Terrain, Physics & Peer ==================== */
 function getSurfaceInfo(wx,wz){
+  const B=BIOMES[S.biomeIdx];
+  const rhw=B.roadHW, shw=rhw+1.7, flatR=shw+12.0, blendR=B.blendW;
   const p=projectToRoad(wx,wz);
   const ad=Math.abs(p.signedLat);
-  const roadY=p.ry+p.bank*clamp(p.signedLat,-ROAD_HW,ROAD_HW);
-  const shldDrop=(ad>ROAD_HW)?clamp((ad-ROAD_HW)/(SHLD_HW-ROAD_HW),0,1)*0.16:0;
+  const roadY=p.ry+p.bank*clamp(p.signedLat,-rhw,rhw);
+  const shldDrop=(ad>rhw)?clamp((ad-rhw)/(shw-rhw),0,1)*0.16:0;
   const corrY=roadY-shldDrop;
-  if(ad<=SHLD_HW){
-    return{y:corrY,onRoad:ad<=ROAD_HW+0.25,onShld:true,isBridge:false,p};
+  if(ad<=shw){
+    return{y:corrY,onRoad:ad<=rhw+0.25,onShld:true,isBridge:false,p};
   }
-  const flatY=corrY-0.10*smooth(SHLD_HW,FLAT_CORRIDOR,ad);
-  if(ad<=FLAT_CORRIDOR){
+  const flatY=corrY-0.12*smooth(shw,flatR,ad);
+  if(ad<=flatR){
     return{y:flatY,onRoad:false,onShld:false,isBridge:false,p};
   }
   const raw=rawTerrainH(wx,wz);
-  if(ad>=BLEND_CORRIDOR){
-    return{y:raw,onRoad:false,onShld:false,isBridge:false,p};
-  }
-  const tOut=smooth(FLAT_CORRIDOR,BLEND_CORRIDOR,ad);
-  return{y:lerp(flatY,raw,tOut),onRoad:false,onShld:false,isBridge:false,p};
+  const distOut=ad-flatR;
+  const maxEnv=Math.max(0.5,distOut*B.slopeEnv);
+  const diff=raw-flatY;
+  const cappedDiff=maxEnv*Math.tanh(diff/maxEnv);
+  const tOut=smooth(flatR,blendR,ad);
+  return{y:flatY+cappedDiff*tOut,onRoad:false,onShld:false,isBridge:false,p};
 }
 function getGroundHeight(wx,wz){return getSurfaceInfo(wx,wz).y;}
 function sampleSurface(wx,wz){return getSurfaceInfo(wx,wz);}
 function blendedTerrainH(wx,wz){return getGroundHeight(wx,wz);}
 
-/* ==================== Chunk Builders ==================== */
+/* ==================== Chunk Builders (Smooth Vertex Normals & Continuous Slopes) ==================== */
 const _tc=new Float32Array(3);
-function terrainColorInto(out,y,slope,B,jitter){
+function terrainColorInto(out,y,grade,wx,wz,B){
+  const n=S.noise;
+  const patch=n?(n.fbm(wx*0.011+3.7,wz*0.011-5.1,2)*0.036):0;
+  const rockT=smooth(B.cliffSlope, B.cliffSlope+0.16, grade);
   let r,g,b;
-  if(B.mode===2){
-    if(y>42 && slope<0.45){r=B.peak[0];g=B.peak[1];b=B.peak[2];}
-    else if(slope>0.42){r=B.rock[0];g=B.rock[1];b=B.rock[2];}
-    else{const t=smooth(8,36,y);r=lerp(B.g1[0],B.g2[0],t);g=lerp(B.g1[1],B.g2[1],t);b=lerp(B.g1[2],B.g2[2],t);}
-  }else if(B.mode===1){
-    const band=Math.sin(y*0.35)*0.5+0.5;
-    if(slope>0.40){r=B.rock[0];g=B.rock[1];b=B.rock[2];}
-    else{r=lerp(B.g1[0],B.g2[0],band);g=lerp(B.g1[1],B.g2[1],band);b=lerp(B.g1[2],B.g2[2],band);}
-  }else if(B.mode===3){
-    if(y<B.waterY+3.0){r=B.g2[0];g=B.g2[1];b=B.g2[2];}
-    else if(slope>0.42){r=B.rock[0];g=B.rock[1];b=B.rock[2];}
-    else{r=B.g1[0];g=B.g1[1];b=B.g1[2];}
+  if(B.shape==="mountain"){
+    const elev=smooth(4,34,y);
+    r=lerp(B.g1[0],B.g2[0],elev); g=lerp(B.g1[1],B.g2[1],elev); b=lerp(B.g1[2],B.g2[2],elev);
+    r=lerp(r,B.rock[0],rockT); g=lerp(g,B.rock[1],rockT); b=lerp(b,B.rock[2],rockT);
+    const snowT=smooth(B.snowY-8,B.snowY+14,y)*(1.0-smooth(B.cliffSlope-0.06,B.cliffSlope+0.18,grade));
+    r=lerp(r,B.peak[0],snowT); g=lerp(g,B.peak[1],snowT); b=lerp(b,B.peak[2],snowT);
+  }else if(B.shape==="mesa"){
+    const band=Math.sin(y*0.26)*0.5+0.5;
+    r=lerp(B.g1[0],B.g2[0],band); g=lerp(B.g1[1],B.g2[1],band); b=lerp(B.g1[2],B.g2[2],band);
+    r=lerp(r,B.rock[0],rockT); g=lerp(g,B.rock[1],rockT); b=lerp(b,B.rock[2],rockT);
+  }else if(B.shape==="coast"){
+    const grassT=smooth(B.waterY+1.4,B.waterY+5.5,y);
+    r=lerp(B.g2[0],B.g1[0],grassT); g=lerp(B.g2[1],B.g1[1],grassT); b=lerp(B.g2[2],B.g1[2],grassT);
+    r=lerp(r,B.rock[0],rockT); g=lerp(g,B.rock[1],rockT); b=lerp(b,B.rock[2],rockT);
+  }else if(B.shape==="flat"){
+    const crust=clamp(patch*4.5+0.5,0,1);
+    r=lerp(B.g1[0],B.g2[0],crust); g=lerp(B.g1[1],B.g2[1],crust); b=lerp(B.g1[2],B.g2[2],crust);
+    r=lerp(r,B.rock[0],rockT); g=lerp(g,B.rock[1],rockT); b=lerp(b,B.rock[2],rockT);
   }else{
-    const t=smooth(-5,35,y);
-    if(slope>0.44){r=B.rock[0];g=B.rock[1];b=B.rock[2];}
-    else{r=lerp(B.g1[0],B.g2[0],t);g=lerp(B.g1[1],B.g2[1],t);b=lerp(B.g1[2],B.g2[2],t);}
+    const t=smooth(-4,38,y);
+    r=lerp(B.g1[0],B.g2[0],t); g=lerp(B.g1[1],B.g2[1],t); b=lerp(B.g1[2],B.g2[2],t);
+    r=lerp(r,B.rock[0],rockT); g=lerp(g,B.rock[1],rockT); b=lerp(b,B.rock[2],rockT);
   }
-  const j=(jitter-0.5)*0.055;
-  out[0]=clamp(r+j,0,1); out[1]=clamp(g+j,0,1); out[2]=clamp(b+j,0,1);
+  out[0]=clamp(r+patch,0,1); out[1]=clamp(g+patch,0,1); out[2]=clamp(b+patch,0,1);
   return out;
 }
-function terrainColor(y,slope,B,jitter){return terrainColorInto([0,0,0],y,slope,B,jitter);}
+function terrainColor(y,grade,B){return terrainColorInto([0,0,0],y,grade,0,0,B);}
 
-function addTreeProp(mb,x,y,z,type,rng){
-  const s=0.85+rng()*0.65, night=S.biomeIdx===4;
+function addTreeProp(mb,x,y,z,B,rng){
+  const s=0.85+rng()*0.65, night=!!B.night, snowTrees=!!B.snowTrees, type=B.tree;
   if(type==="pineOak"||type==="autumn"){
     if(type==="pineOak" && rng()<0.55){
       mb.taperCyl(x,y,z,0.26*s,0.14*s,1.8*s,5,0.34,0.23,0.16);
@@ -297,7 +314,7 @@ function addTreeProp(mb,x,y,z,type,rng){
     mb.taperCyl(x,y,z,0.24*s,0.12*s,1.9*s,5,0.28,0.20,0.16);
     mb.cone(x,y+1.2*s,z,1.8*s,2.9*s,7,0.12,0.24,0.20,rng);
     mb.cone(x,y+2.7*s,z,1.35*s,2.5*s,7,0.15,0.29,0.25,rng);
-    mb.cone(x,y+4.0*s,z,0.88*s,1.9*s,7,S.biomeIdx===2?0.86:0.18,S.biomeIdx===2?0.91:0.32,S.biomeIdx===2?0.96:0.24,rng);
+    mb.cone(x,y+4.0*s,z,0.88*s,1.9*s,7,snowTrees?0.86:0.18,snowTrees?0.91:0.32,snowTrees?0.96:0.24,rng);
   }else if(type==="palm"){
     const leanX=(rng()-0.5)*0.9*s, leanZ=(rng()-0.5)*0.9*s;
     mb.taperCyl(x,y,z,0.24*s,0.18*s,2.4*s,6,0.42,0.31,0.22,leanX*0.4,leanZ*0.4);
@@ -308,59 +325,89 @@ function addTreeProp(mb,x,y,z,type,rng){
       mb.tri(tx,ty,tz, tx+fx*0.55,ty+0.4*s,tz+fz*0.55-0.25*s, tx+fx,ty-0.45*s,tz+fz, 0.24,0.47,0.22);
       mb.tri(tx,ty,tz, tx+fx,ty-0.45*s,tz+fz, tx+fx*0.55,ty+0.4*s,tz+fz*0.55+0.25*s, 0.20,0.41,0.18);
     }
+  }else if(type==="rock"){
+    const h=0.8+rng()*1.4, rc=B.rock;
+    mb.foliage(x,y+h*0.45,z, 1.3*s,h*0.75,1.1*s, rc[0],rc[1],rc[2], rng);
+    if(rng()>0.45)mb.foliage(x+0.8*s,y+h*0.25,z-0.5*s, 0.75*s,h*0.42,0.70*s, B.g2[0]*0.9,B.g2[1]*0.9,B.g2[2]*0.9, rng);
   }
 }
 
-const _terrH=new Float32Array((CHUNK_CELLS+1)*(CHUNK_CELLS+1));
-function _addTerrTri(mb,x1,y1,z1,x2,y2,z2,x3,y3,z3,B,jit){
-  const ux=x2-x1,uy=y2-y1,uz=z2-z1, vx=x3-x1,vy=y3-y1,vz=z3-z1;
-  let nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
-  const l=Math.hypot(nx,ny,nz)||1; nx/=l; ny/=l; nz/=l;
-  terrainColorInto(_tc,(y1+y2+y3)*(1/3),1-Math.abs(ny),B,jit);
-  mb.tri(x1,y1,z1,x2,y2,z2,x3,y3,z3,_tc[0],_tc[1],_tc[2],nx,ny,nz);
+const _TC_G=CHUNK_CELLS+3, _TC_V=CHUNK_CELLS+1;
+const _terrH=new Float32Array(_TC_G*_TC_G);
+const _tvx=new Float32Array(_TC_V*_TC_V), _tvy=new Float32Array(_TC_V*_TC_V), _tvz=new Float32Array(_TC_V*_TC_V);
+const _tnx=new Float32Array(_TC_V*_TC_V), _tny=new Float32Array(_TC_V*_TC_V), _tnz=new Float32Array(_TC_V*_TC_V);
+const _tcr=new Float32Array(_TC_V*_TC_V), _tcg=new Float32Array(_TC_V*_TC_V), _tcb=new Float32Array(_TC_V*_TC_V);
+function _emitSmoothTri(mb,ia,ib,ic){
+  mb.smoothTri(
+    _tvx[ia],_tvy[ia],_tvz[ia],_tnx[ia],_tny[ia],_tnz[ia],_tcr[ia],_tcg[ia],_tcb[ia],
+    _tvx[ib],_tvy[ib],_tvz[ib],_tnx[ib],_tny[ib],_tnz[ib],_tcr[ib],_tcg[ib],_tcb[ib],
+    _tvx[ic],_tvy[ic],_tvz[ic],_tnx[ic],_tny[ic],_tnz[ic],_tcr[ic],_tcg[ic],_tcb[ic]
+  );
 }
 
 function buildTerrainChunk(cx,cz){
   const B=BIOMES[S.biomeIdx];
-  const x0=cx*CHUNK_SZ, z0=cz*CHUNK_SZ, N=CHUNK_CELLS, row=N+1;
+  const x0=cx*CHUNK_SZ, z0=cz*CHUNK_SZ, N=CHUNK_CELLS;
+  for(let i=-1;i<=N+1;i++){
+    const wx=x0+i*CELL_SZ, base=(i+1)*_TC_G;
+    for(let j=-1;j<=N+1;j++)_terrH[base+(j+1)]=getGroundHeight(wx,z0+j*CELL_SZ);
+  }
+  const invSpan=1.0/(2.0*CELL_SZ);
   for(let i=0;i<=N;i++){
-    const wx=x0+i*CELL_SZ, base=i*row;
-    for(let j=0;j<=N;j++)_terrH[base+j]=getGroundHeight(wx,z0+j*CELL_SZ);
+    const wx=x0+i*CELL_SZ, hb=(i+1)*_TC_G, vb=i*_TC_V;
+    for(let j=0;j<=N;j++){
+      const wz=z0+j*CELL_SZ, hi=hb+(j+1), vi=vb+j;
+      const wy=_terrH[hi];
+      const dhdx=(_terrH[hi+_TC_G]-_terrH[hi-_TC_G])*invSpan;
+      const dhdz=(_terrH[hi+1]-_terrH[hi-1])*invSpan;
+      let nx=-dhdx, ny=1.0, nz=-dhdz;
+      const l=Math.hypot(nx,ny,nz)||1; nx/=l; ny/=l; nz/=l;
+      const grade=Math.hypot(dhdx,dhdz);
+      _tvx[vi]=wx; _tvy[vi]=wy; _tvz[vi]=wz;
+      _tnx[vi]=nx; _tny[vi]=ny; _tnz[vi]=nz;
+      terrainColorInto(_tc,wy,grade,wx,wz,B);
+      _tcr[vi]=_tc[0]; _tcg[vi]=_tc[1]; _tcb[vi]=_tc[2];
+    }
   }
   const mb=new MeshBuf(N*N*6+360);
   const hash=((cx*73856093)^(cz*19349663)^(S.seed*83492791))>>>0;
   const rng=mulberry32(hash||1);
 
   for(let i=0;i<N;i++){
-    const ax=x0+i*CELL_SZ, bx=ax+CELL_SZ, i0=i*row, i1=(i+1)*row;
+    const i0=i*_TC_V, i1=(i+1)*_TC_V;
     for(let j=0;j<N;j++){
-      const az=z0+j*CELL_SZ, dz=az+CELL_SZ;
-      const ay=_terrH[i0+j], by=_terrH[i1+j], cyp=_terrH[i1+j+1], dy=_terrH[i0+j+1];
+      const i00=i0+j, i01=i0+j+1, i10=i1+j, i11=i1+j+1;
       if((i+j)&1){
-        _addTerrTri(mb,ax,ay,az,ax,dy,dz,bx,by,az,B,rng());
-        _addTerrTri(mb,bx,by,az,ax,dy,dz,bx,cyp,dz,B,rng());
+        _emitSmoothTri(mb,i00,i01,i10);
+        _emitSmoothTri(mb,i10,i01,i11);
       }else{
-        _addTerrTri(mb,ax,ay,az,ax,dy,dz,bx,cyp,dz,B,rng());
-        _addTerrTri(mb,ax,ay,az,bx,cyp,dz,bx,by,az,B,rng());
+        _emitSmoothTri(mb,i00,i01,i11);
+        _emitSmoothTri(mb,i00,i11,i10);
       }
     }
   }
 
   const obs=[];
+  const clearDist=shldHW()+10.0;
   const propCount=Math.floor((S.qual===0?8:S.qual===1?14:20)*B.density);
   for(let p=0;p<propCount;p++){
     const px=x0+rng()*CHUNK_SZ, pz=z0+rng()*CHUNK_SZ;
     const pr=projectToRoad(px,pz);
-    if(pr.dist<16.0)continue;
+    if(pr.dist<clearDist)continue;
     const py=getGroundHeight(px,pz);
     if(B.water && py<B.waterY+1.0)continue;
-    if(rng()<0.22){
-      const bs=0.8+rng()*1.4;
-      mb.foliage(px,py+bs*0.28,pz,bs*1.1,bs*0.65,bs*0.95,B.rock[0],B.rock[1],B.rock[2],rng);
-      obs.push({x:px,z:pz,r:bs*0.85});
+    if(rng()<0.22 || B.tree==="rock"){
+      if(B.tree==="rock" && rng()<0.55){
+        addTreeProp(mb,px,py-0.20,pz,B,rng);
+        obs.push({x:px,z:pz,r:1.05});
+      }else{
+        const bs=0.8+rng()*1.4;
+        mb.foliage(px,py+bs*0.28,pz,bs*1.1,bs*0.65,bs*0.95,B.rock[0],B.rock[1],B.rock[2],rng);
+        obs.push({x:px,z:pz,r:bs*0.85});
+      }
     }else{
-      addTreeProp(mb,px,py-0.25,pz,B.tree,rng);
-      obs.push({x:px,z:pz,r:B.tree===1?0.55:0.7});
+      addTreeProp(mb,px,py-0.25,pz,B,rng);
+      obs.push({x:px,z:pz,r:B.tree==="cactus"?0.55:0.7});
     }
   }
   const res=mb.upload();
@@ -383,7 +430,7 @@ function _roadStrip(mb,a,b,l0,l1,y0,y1,c,shade){
 const _SHARP_COL=[0.96,0.74,0.22];
 
 function buildRoadChunk(rcIdx){
-  const B=BIOMES[S.biomeIdx];
+  const B=BIOMES[S.biomeIdx], rhw=B.roadHW, shw=rhw+1.7, innerW=rhw-0.28;
   const kStart=rcIdx*ROAD_CHUNK_SEGS, kEnd=kStart+ROAD_CHUNK_SEGS;
   const mb=new MeshBuf(ROAD_CHUNK_SEGS*52);
   const pt=(nd,lat,yOff)=>{
@@ -398,17 +445,17 @@ function buildRoadChunk(rcIdx){
     const sharp=Math.abs(a.curv)>0.014;
     const edgeCol=sharp?_SHARP_COL:B.line;
     const shade=(k&1)?1.0:0.97;
-    _roadStrip(mb,a,b,-SHLD_HW,-ROAD_HW,0,0,B.shld,shade);
-    _roadStrip(mb,a,b,-ROAD_HW,-4.22,0.015,0.015,edgeCol,shade);
-    _roadStrip(mb,a,b,-4.22,-0.14,0,0,B.road,shade);
+    _roadStrip(mb,a,b,-shw,-rhw,0,0,B.shld,shade);
+    _roadStrip(mb,a,b,-rhw,-innerW,0.015,0.015,edgeCol,shade);
+    _roadStrip(mb,a,b,-innerW,-0.14,0,0,B.road,shade);
     _roadStrip(mb,a,b,-0.14, 0.14,0.014,0.014,midCol,shade);
-    _roadStrip(mb,a,b, 0.14, 4.22,0,0,B.road,shade);
-    _roadStrip(mb,a,b, 4.22,ROAD_HW,0.015,0.015,edgeCol,shade);
-    _roadStrip(mb,a,b, ROAD_HW,SHLD_HW,0,0,B.shld,shade);
+    _roadStrip(mb,a,b, 0.14, innerW,0,0,B.road,shade);
+    _roadStrip(mb,a,b, innerW,rhw,0.015,0.015,edgeCol,shade);
+    _roadStrip(mb,a,b, rhw,shw,0,0,B.shld,shade);
 
     if(sharp && ((k%4)+4)%4===0){
       const outSide=-Math.sign(a.curv);
-      const cp=pt(a,outSide*5.65,0);
+      const cp=pt(a,outSide*(rhw+1.15),0);
       mb.taperCyl(cp[0],cp[1]-0.85,cp[2],0.06,0.05,2.05,5,0.48,0.50,0.54);
       const sx0=cp[0], sy0=cp[1]+1.48, sz0=cp[2];
       const sg=(u,v,w)=>[sx0+a.nx*u+a.tx*w, sy0+v, sz0+a.nz*u+a.tz*w];
@@ -440,9 +487,9 @@ function buildRoadChunk(rcIdx){
       chvFace( 0.13, 0.08);
     }else if(((k%8)+8)%8===0){
       for(const side of [-1,1]){
-        const bp=pt(a,side*5.25,0.35);
+        const bp=pt(a,side*(rhw+0.75),0.35);
         mb.taperCyl(bp[0],bp[1]-0.42,bp[2],0.06,0.05,0.85,5,0.88,0.88,0.90);
-        const tip=S.biomeIdx===4?[1.0,0.58,0.15]:[0.95,0.35,0.18];
+        const tip=B.tipCol;
         mb.taperCyl(bp[0],bp[1]+0.32,bp[2],0.065,0.065,0.14,5,...tip);
       }
     }
@@ -456,7 +503,7 @@ function buildCloudChunk(cx,cz){
   if(rng()<0.28)return null;
   const mb=new MeshBuf(260);
   const count=1+((rng()*2)|0);
-  const baseCol=S.biomeIdx===4?[0.16,0.19,0.30]:S.biomeIdx===1||S.biomeIdx===3?[0.98,0.86,0.78]:[0.97,0.98,1.0];
+  const baseCol=BIOMES[S.biomeIdx].cloudCol;
   const W=WEATHERS[S.weatherIdx];
   const cCol=baseCol.map(c=>lerp(c,0.48,W.cloudTint));
   for(let i=0;i<count;i++){
