@@ -529,9 +529,9 @@ function updateChunks(){
       }
     }
   }
-  const curRc=Math.floor(car.s/(ROAD_CHUNK_SEGS*DS)), rRad=rad*3;
+  const curRc=Math.floor(car.s/(ROAD_CHUNK_SEGS*DS)), rRad=Math.max(rad*4+2,10);
   for(const [rk,rc] of roadChunks){if(Math.abs(rk-curRc)>rRad+2){delBuf(rc);roadChunks.delete(rk);}}
-  const roadCap=bootMode?(rRad*2+1):(builtTerr?1:2);
+  const roadCap=bootMode?(rRad*2+1):(builtTerr?3:5);
   let builtRoad=0;
   for(let d=0;d<=rRad&&builtRoad<roadCap;d++){
     const a=curRc+d;
