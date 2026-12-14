@@ -74,9 +74,13 @@ function roadCurvature(s, angle){
   if(zt===1){
     c += zBlend*B.hairpinAmt*cScale*(0.0135*Math.sin(sw*0.022+p[1]) + 0.0070*Math.cos(sw*0.036+p[2]));
   }else if(zt===2){
-    c += zBlend*(0.5+0.5*B.hairpinAmt)*cScale*(0.009*Math.sin(sw*0.018+p[0]));
+    c += zBlend*B.hairpinAmt*cScale*(0.009*Math.sin(sw*0.018+p[0]));
   }else if(zt===3){
-    c *= 0.55;
+    c *= 0.45;
+  }
+  if(B.hairpinAmt<=0.01){
+    const dead=B.curvMax*0.14;
+    c=(Math.abs(c)<=dead)?0:(c-Math.sign(c)*dead)/0.86;
   }
   if(Math.abs(angle)>0.92){
     const excess=Math.abs(angle)-0.92;
@@ -89,9 +93,9 @@ function roadWantGrade(s, curY, dir){
   const B=BIOMES[S.biomeIdx], n=S.noise, trk=S.trk;
   const gm=trk?trk.gradeMul:0.85, fm=(trk?trk.freqMul:1.0)*B.gradeFreq;
   const eo=(trk?trk.elevOff:6.0)*clamp(B.amp/45,0.22,1.25);
-  const minRoadY=B.water?(B.waterY+5.4):2.0;
+  const minRoadY=(B.waterY!==null)?(B.waterY+5.4):2.0;
   const elevSpan=Math.max(4.0, B.amp*0.42);
-  const baseCenter=(B.water?(B.waterY+12.0):(4.0+B.amp*0.22))+eo;
+  const baseCenter=((B.waterY!==null)?(B.waterY+12.0):(4.0+B.amp*0.22))+eo;
   const maxRoadY=baseCenter+elevSpan;
   const w1=n?n.fbm(s*0.0009*fm,S.phases[2],3):0;
   const w2=Math.sin(s*0.0020*fm+S.phases[3])*0.85;
@@ -115,8 +119,8 @@ function makeNode(k,x,z,angle,curv,y,grade){
 
 function ensureSpineRange(minK,maxK){
   const B=BIOMES[S.biomeIdx], eo=(S.trk?S.trk.elevOff:6.0)*clamp(B.amp/45,0.22,1.25);
-  const minRoadY=B.water?(B.waterY+5.4):2.0;
-  const baseCenter=(B.water?(B.waterY+12.0):(4.0+B.amp*0.22))+eo;
+  const minRoadY=(B.waterY!==null)?(B.waterY+5.4):2.0;
+  const baseCenter=((B.waterY!==null)?(B.waterY+12.0):(4.0+B.amp*0.22))+eo;
   const gLim=Math.min(B.gradeMax,0.095);
   const maxDGrade=0.0045; // smooth crest/sag transitions, zero kinks
 
@@ -247,7 +251,6 @@ function getSurfaceInfo(wx,wz){
 }
 function getGroundHeight(wx,wz){return getSurfaceInfo(wx,wz).y;}
 function sampleSurface(wx,wz){return getSurfaceInfo(wx,wz);}
-function blendedTerrainH(wx,wz){return getGroundHeight(wx,wz);}
 
 /* ==================== Chunk Builders (Smooth Vertex Normals & Continuous Slopes) ==================== */
 const _tc=new Float32Array(3);
@@ -260,13 +263,15 @@ function terrainColorInto(out,y,grade,wx,wz,B){
     const elev=smooth(4,34,y);
     r=lerp(B.g1[0],B.g2[0],elev); g=lerp(B.g1[1],B.g2[1],elev); b=lerp(B.g1[2],B.g2[2],elev);
     r=lerp(r,B.rock[0],rockT); g=lerp(g,B.rock[1],rockT); b=lerp(b,B.rock[2],rockT);
-    const snowT=smooth(B.snowY-8,B.snowY+14,y)*(1.0-smooth(B.cliffSlope-0.06,B.cliffSlope+0.18,grade));
-    r=lerp(r,B.peak[0],snowT); g=lerp(g,B.peak[1],snowT); b=lerp(b,B.peak[2],snowT);
+    if(B.snowY!==null && B.peak){
+      const snowT=smooth(B.snowY-8,B.snowY+14,y)*(1.0-smooth(B.cliffSlope-0.06,B.cliffSlope+0.18,grade));
+      r=lerp(r,B.peak[0],snowT); g=lerp(g,B.peak[1],snowT); b=lerp(b,B.peak[2],snowT);
+    }
   }else if(B.shape==="mesa"){
     const band=Math.sin(y*0.26)*0.5+0.5;
     r=lerp(B.g1[0],B.g2[0],band); g=lerp(B.g1[1],B.g2[1],band); b=lerp(B.g1[2],B.g2[2],band);
     r=lerp(r,B.rock[0],rockT); g=lerp(g,B.rock[1],rockT); b=lerp(b,B.rock[2],rockT);
-  }else if(B.shape==="coast"){
+  }else if(B.shape==="coast" && B.waterY!==null){
     const grassT=smooth(B.waterY+1.4,B.waterY+5.5,y);
     r=lerp(B.g2[0],B.g1[0],grassT); g=lerp(B.g2[1],B.g1[1],grassT); b=lerp(B.g2[2],B.g1[2],grassT);
     r=lerp(r,B.rock[0],rockT); g=lerp(g,B.rock[1],rockT); b=lerp(b,B.rock[2],rockT);
@@ -282,7 +287,6 @@ function terrainColorInto(out,y,grade,wx,wz,B){
   out[0]=clamp(r+patch,0,1); out[1]=clamp(g+patch,0,1); out[2]=clamp(b+patch,0,1);
   return out;
 }
-function terrainColor(y,grade,B){return terrainColorInto([0,0,0],y,grade,0,0,B);}
 
 function addTreeProp(mb,x,y,z,B,rng){
   const s=0.85+rng()*0.65, night=!!B.night, snowTrees=!!B.snowTrees, type=B.tree;
@@ -395,7 +399,7 @@ function buildTerrainChunk(cx,cz){
     const pr=projectToRoad(px,pz);
     if(pr.dist<clearDist)continue;
     const py=getGroundHeight(px,pz);
-    if(B.water && py<B.waterY+1.0)continue;
+    if(B.waterY!==null && py<B.waterY+1.0)continue;
     if(rng()<0.22 || B.tree==="rock"){
       if(B.tree==="rock" && rng()<0.55){
         addTreeProp(mb,px,py-0.20,pz,B,rng);

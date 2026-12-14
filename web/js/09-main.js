@@ -416,7 +416,7 @@ function stepPhysics(dt){
   }
   const B=BIOMES[S.biomeIdx];
   const nextX=car.x+car.vx*dt, nextZ=car.z+car.vz*dt;
-  if(B.water){
+  if(B.waterY!==null){
     const nextH=getGroundHeight(nextX,nextZ);
     if(nextH<B.waterY+0.65){
       const prW=projectToRoad(nextX,nextZ);
@@ -479,7 +479,7 @@ function stepPhysics(dt){
     car.y+=car.vy*dt;
     if(car.y<=gY){car.y=gY;car.vy=slopeVy;car.grounded=true;}
   }
-  if(B.water && car.y<B.waterY+0.25){
+  if(B.waterY!==null && car.y<B.waterY+0.25){
     car.y=B.waterY+0.25;
     if(car.vy<0)car.vy=0;
   }
@@ -498,7 +498,6 @@ function stepPhysics(dt){
 const _camEye=new Float32Array(3), _camGaze=new Float32Array(3), _wPt=new Float32Array(3);
 const _skyZen=new Float32Array(3), _skyMid=new Float32Array(3), _fogCol=new Float32Array(3);
 const _sunCol=new Float32Array(3), _skyAmb=new Float32Array(3), _gndAmb=new Float32Array(3);
-const _DUST_SNOW=[0.9,0.94,0.98], _DUST_SAND=[0.82,0.60,0.42], _DUST_DIRT=[0.72,0.68,0.58];
 function _mixGreyInto(out,c,t){const g=(c[0]+c[1]+c[2])*(1/3);out[0]=lerp(c[0],g*0.92,t);out[1]=lerp(c[1],g*0.95,t);out[2]=lerp(c[2],g*1.02,t);}
 function _scaleV3Into(out,c,s){out[0]=c[0]*s;out[1]=c[1]*s;out[2]=c[2]*s;}
 
@@ -635,7 +634,7 @@ function render(now){
   for(const rc of roadChunks.values()){if(rc){bindWorldVbo(rc.vbo);gl.drawArrays(gl.TRIANGLES,0,rc.count);}}
   if(gl.polygonOffset)gl.disable(gl.POLYGON_OFFSET_FILL);
 
-  if(B.water){
+  if(B.waterY!==null){
     gl.useProgram(waterProg);
     gl.bindBuffer(gl.ARRAY_BUFFER,waterVbo);
     gl.enableVertexAttribArray(watLoc.aXZ);
