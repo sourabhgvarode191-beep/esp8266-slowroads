@@ -115,8 +115,17 @@ function initWorld(seed){
   S.seed=seed;
   S.noise=new Noise2D(seed);
   const r=mulberry32(seed+99);
-  S.phases=[r()*6.28,r()*6.28,r()*6.28,r()*6.28,r()*6.28];
-  posSpine=[]; negSpine=[];
+  S.phases=[r()*6.283,r()*6.283,r()*6.283,r()*6.283,r()*6.283];
+  S.trk={
+    curvMul:0.78+r()*0.40,
+    gradeMul:0.65+r()*0.33,
+    freqMul:0.85+r()*0.32,
+    hillAmpMul:0.78+r()*0.38,
+    zoneLen:420+r()*220,
+    elevOff:r()*12.0
+  };
+  posSpine.length=0; negSpine.length=0;
+  posFinalK=-1; negFinalK=0;
   clearWorldChunks();
   ensureSpineRange(-180,320);
   elSeed.textContent="#"+seed;
@@ -124,12 +133,14 @@ function initWorld(seed){
 }
 
 function rebuildTerrainOnly(){
+  const maxK=Math.max(320,posSpine.length?posSpine[posSpine.length-1].k:320);
+  const minK=Math.min(-180,negSpine.length?negSpine[negSpine.length-1].k:-180);
+  posSpine.length=0; negSpine.length=0;
+  posFinalK=-1; negFinalK=0;
   clearWorldChunks();
-  for(const nd of posSpine){nd.rawH=rawTerrainH(nd.x,nd.z);nd.yReady=false;}
-  for(const nd of negSpine){if(nd){nd.rawH=rawTerrainH(nd.x,nd.z);nd.yReady=false;}}
-  ensureSpineRange(-(negSpine.length-1),posSpine.length-1);
-  const pr=projectToRoad(car.x,car.z);
-  if(car.y<pr.ry)car.y=pr.ry+0.2;
+  ensureSpineRange(minK,maxK);
+  car.y=getGroundHeight(car.x,car.z);
+  car.prevGY=car.y;
 }
 
 function setBiome(idx){
@@ -142,15 +153,26 @@ function setBiome(idx){
 }
 function cycleBiome(){setBiome(S.biomeIdx+1);}
 
-function setWeather(idx){
-  S.weatherIdx=(idx+WEATHERS.length)%WEATHERS.length;
-  elWeather.textContent=WEATHERS[S.weatherIdx].name;
-  for(const c of cloudChunks.values())delBuf(c);
-  cloudChunks.clear();
+function applyWeather(idx,fromRemote=false){
+  const next=((idx|0)%WEATHERS.length+WEATHERS.length)%WEATHERS.length;
+  const changed=next!==S.weatherIdx;
+  S.weatherIdx=next;
+  elWeather.textContent=WEATHERS[next].name;
+  if(changed){
+    for(const c of cloudChunks.values())delBuf(c);
+    cloudChunks.clear();
+  }
   syncDrawer();
-  saveSharedCfg();
-  toast("Weather: "+WEATHERS[S.weatherIdx].name);
+  try{localStorage.setItem("sr_shared_cfg",JSON.stringify(pickKeys(SHARED_CFG_KEYS)));}catch(_){}
+  if(!fromRemote){
+    sendWeatherReliable(next);
+    saveSharedCfg();
+    toast("Weather: "+WEATHERS[next].name);
+  }else if(changed){
+    toast("Weather: "+WEATHERS[next].name);
+  }
 }
+function setWeather(idx){applyWeather(idx,false);}
 
 function setCar(idx){
   S.carIdx=(idx+CAR_DEFS.length)%CAR_DEFS.length;
@@ -285,10 +307,10 @@ function spawnNearPeer(){
   car.yaw=Math.atan2(pr.tx,pr.tz);
   const def=CAR_DEFS[S.carIdx], nfx=Math.sin(car.yaw), nfz=Math.cos(car.yaw), nrx=Math.cos(car.yaw), nrz=-Math.sin(car.yaw);
   const hw=def.wid*0.42, hl=def.len*0.36;
-  const hFL=sampleSurface(car.x+nfx*hl-nrx*hw, car.z+nfz*hl-nrz*hw).y;
-  const hFR=sampleSurface(car.x+nfx*hl+nrx*hw, car.z+nfz*hl+nrz*hw).y;
-  const hRL=sampleSurface(car.x-nfx*hl-nrx*hw, car.z-nfz*hl-nrz*hw).y;
-  const hRR=sampleSurface(car.x-nfx*hl+nrx*hw, car.z-nfz*hl+nrz*hw).y;
+  const hFL=getGroundHeight(car.x+nfx*hl-nrx*hw, car.z+nfz*hl-nrz*hw);
+  const hFR=getGroundHeight(car.x+nfx*hl+nrx*hw, car.z+nfz*hl+nrz*hw);
+  const hRL=getGroundHeight(car.x-nfx*hl-nrx*hw, car.z-nfz*hl-nrz*hw);
+  const hRR=getGroundHeight(car.x-nfx*hl+nrx*hw, car.z-nfz*hl+nrz*hw);
   car.y=(hFL+hFR+hRL+hRR)*0.25; car.prevGY=car.y;
   car.pitch=-Math.atan2((hFL+hFR)*0.5-(hRL+hRR)*0.5, hl*2);
   car.roll=Math.atan2((hFR+hRR)*0.5-(hFL+hRL)*0.5, hw*2);

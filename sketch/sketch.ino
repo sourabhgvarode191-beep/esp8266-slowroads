@@ -49,6 +49,9 @@ struct MpSlot {
   uint8_t latestBin[40];
   uint8_t latestBinLen;
   bool hasLatestBin;
+  bool hasPendingW;
+  int8_t pendingW;
+  String pendingCfg;
   uint8_t rx[560];
   uint16_t rxLen;
 };
@@ -100,6 +103,8 @@ bool busyTransfer = false;
 
 // Shared settings JSON persisted in /cfg.txt (never stores graphics settings)
 String savedCfgJson = "{}";
+int8_t savedWeatherIdx = -1;
+bool dirtyCfgSave = false;
 String lastMusJson = "";
 uint32_t mp3Rev = 1;
 
@@ -415,18 +420,26 @@ void sendWelcomeTo(int idx) {
   if (!mpSlots[idx].active) return;
   int other = 1 - idx;
   String out;
-  out.reserve(220 + savedCfgJson.length());
-  char buf[160];
+  out.reserve(240 + savedCfgJson.length());
+  char buf[192];
   snprintf(buf, sizeof(buf),
-           "{\"t\":\"welcome\",\"id\":%d,\"role\":\"%s\",\"cnt\":%u,\"peer\":%s,\"peerRole\":\"%s\",\"hw\":%u,\"mp3rev\":%lu,\"cfg\":",
+           "{\"t\":\"welcome\",\"id\":%d,\"role\":\"%s\",\"cnt\":%u,\"peer\":%s,\"peerRole\":\"%s\",\"hw\":%u,\"mp3rev\":%lu,\"weatherIdx\":%d,\"cfg\":",
            idx + 1, mpSlots[idx].role.c_str(), activeSlotCount(),
            mpSlots[other].active ? "true" : "false",
            mpSlots[other].active ? mpSlots[other].role.c_str() : "",
-           stableMask, static_cast<unsigned long>(mp3Rev));
+           stableMask, static_cast<unsigned long>(mp3Rev), static_cast<int>(savedWeatherIdx));
   out += buf;
   out += savedCfgJson;
   out += '}';
   wsSendStr(mpSlots[idx].sock, out);
+  if (savedWeatherIdx >= 0) {
+    char wbuf[36];
+    snprintf(wbuf, sizeof(wbuf), "{\"t\":\"weather\",\"w\":%d}", static_cast<int>(savedWeatherIdx));
+    if (!wsSendFrame(mpSlots[idx].sock, 0x1, wbuf, strlen(wbuf), true)) {
+      mpSlots[idx].hasPendingW = true;
+      mpSlots[idx].pendingW = savedWeatherIdx;
+    }
+  }
   if (mpSlots[other].active && lastMusJson.length() > 0 && mpSlots[1].role == "pass") {
     wsSendStr(mpSlots[idx].sock, lastMusJson);
   }
@@ -453,8 +466,16 @@ void broadcastMp3Sync() {
 }
 
 void flushDeferredKm(bool force = false) {
-  if (!dirtyKmSave) return;
   uint8_t cnt = activeSlotCount();
+  if (dirtyCfgSave && (force || cnt < 2)) {
+    dirtyCfgSave = false;
+    File cf = LittleFS.open("/cfg.txt", "w");
+    if (cf) {
+      cf.print(savedCfgJson);
+      cf.close();
+    }
+  }
+  if (!dirtyKmSave) return;
   float minStep = (cnt >= 2) ? 10.0f : (cnt == 1 ? 2.0f : 0.0f);
   if (!force && cnt > 0 && fabsf(savedState.totalKm - lastCommittedKm) < minStep) return;
   lastCommittedKm = savedState.totalKm;
@@ -472,6 +493,9 @@ void dropSlot(int idx) {
   mpSlots[idx].rxLen = 0;
   mpSlots[idx].hasLatestBin = false;
   mpSlots[idx].latestBinLen = 0;
+  mpSlots[idx].hasPendingW = false;
+  mpSlots[idx].pendingW = -1;
+  mpSlots[idx].pendingCfg = "";
   mpSlots[idx].maxAvW = 0;
 
   if (idx == 0 && mpSlots[1].active) {
@@ -488,6 +512,9 @@ void dropSlot(int idx) {
     if (mpSlots[1].hasLatestBin && mpSlots[1].latestBinLen > 0) {
       memcpy(mpSlots[0].latestBin, mpSlots[1].latestBin, mpSlots[1].latestBinLen);
     }
+    mpSlots[0].hasPendingW = mpSlots[1].hasPendingW;
+    mpSlots[0].pendingW = mpSlots[1].pendingW;
+    mpSlots[0].pendingCfg = mpSlots[1].pendingCfg;
     mpSlots[0].rxLen = mpSlots[1].rxLen;
     if (mpSlots[1].rxLen > 0) memcpy(mpSlots[0].rx, mpSlots[1].rx, mpSlots[1].rxLen);
     mpSlots[1].sock = WiFiClient();
@@ -498,6 +525,9 @@ void dropSlot(int idx) {
     mpSlots[1].rxLen = 0;
     mpSlots[1].hasLatestBin = false;
     mpSlots[1].latestBinLen = 0;
+    mpSlots[1].hasPendingW = false;
+    mpSlots[1].pendingW = -1;
+    mpSlots[1].pendingCfg = "";
     mpSlots[1].maxAvW = 0;
     sendWelcomeTo(0);
   } else if (mpSlots[1 - idx].active) {
@@ -512,6 +542,11 @@ void parseD0FromCfg(const String& cfg) {
     long v = strtol(cfg.c_str() + idx + 5, nullptr, 10);
     if (v >= 10 && v <= 200) d0PulseMs = static_cast<uint16_t>(v);
   }
+  int wi = cfg.indexOf("\"weatherIdx\":");
+  if (wi >= 0) {
+    long w = strtol(cfg.c_str() + wi + 13, nullptr, 10);
+    if (w >= 0 && w <= 4) savedWeatherIdx = static_cast<int8_t>(w);
+  }
 }
 
 void persistSharedCfg(const String& cfg) {
@@ -519,10 +554,38 @@ void persistSharedCfg(const String& cfg) {
   if (cfg == savedCfgJson) return;
   savedCfgJson = cfg;
   parseD0FromCfg(savedCfgJson);
-  File cf = LittleFS.open("/cfg.txt", "w");
-  if (cf) {
-    cf.print(savedCfgJson);
-    cf.close();
+  if (activeSlotCount() < 2) {
+    dirtyCfgSave = false;
+    File cf = LittleFS.open("/cfg.txt", "w");
+    if (cf) {
+      cf.print(savedCfgJson);
+      cf.close();
+    }
+  } else {
+    dirtyCfgSave = true;
+  }
+}
+
+void sendReliableWeather(int dstIdx, int8_t w) {
+  if (dstIdx < 0 || dstIdx > 1 || !mpSlots[dstIdx].active || w < 0 || w > 4) return;
+  char wbuf[36];
+  snprintf(wbuf, sizeof(wbuf), "{\"t\":\"weather\",\"w\":%d}", static_cast<int>(w));
+  if (!wsSendFrame(mpSlots[dstIdx].sock, 0x1, wbuf, strlen(wbuf), true)) {
+    mpSlots[dstIdx].hasPendingW = true;
+    mpSlots[dstIdx].pendingW = w;
+  } else {
+    mpSlots[dstIdx].hasPendingW = false;
+  }
+}
+
+void sendReliableCfg(int dstIdx, const char* msg, size_t len) {
+  if (dstIdx < 0 || dstIdx > 1 || !mpSlots[dstIdx].active || len == 0 || len > 520) return;
+  if (!wsSendFrame(mpSlots[dstIdx].sock, 0x1, msg, len, true)) {
+    mpSlots[dstIdx].pendingCfg = "";
+    mpSlots[dstIdx].pendingCfg.reserve(len + 1);
+    for (size_t i = 0; i < len; i++) mpSlots[dstIdx].pendingCfg += msg[i];
+  } else {
+    mpSlots[dstIdx].pendingCfg = "";
   }
 }
 
@@ -589,6 +652,22 @@ void handleWsPayload(int idx, const char* msg, size_t len) {
       }
       Serial.printf("MP P2 selected role: %s\n", role.c_str());
     }
+  } else if (typ == "weather") {
+    int wp = s.indexOf("\"w\":");
+    if (wp >= 0) {
+      long w = strtol(s.c_str() + wp + 4, nullptr, 10);
+      if (w >= 0 && w <= 4) {
+        savedWeatherIdx = static_cast<int8_t>(w);
+        int cwi = savedCfgJson.indexOf("\"weatherIdx\":");
+        if (cwi >= 0) {
+          int ce = cwi + 13;
+          while (ce < static_cast<int>(savedCfgJson.length()) && savedCfgJson[ce] >= '0' && savedCfgJson[ce] <= '9') ce++;
+          savedCfgJson = savedCfgJson.substring(0, cwi + 13) + String(savedWeatherIdx) + savedCfgJson.substring(ce);
+          dirtyCfgSave = true;
+        }
+        sendReliableWeather(1 - idx, savedWeatherIdx);
+      }
+    }
   } else if (typ == "cfg") {
     int dp = s.indexOf("\"d\":");
     if (dp >= 0) {
@@ -607,8 +686,7 @@ void handleWsPayload(int idx, const char* msg, size_t len) {
         if (innerEnd > ob) {
           String inner = s.substring(ob, innerEnd + 1);
           persistSharedCfg(inner);
-          int other = 1 - idx;
-          if (mpSlots[other].active) wsSendFrame(mpSlots[other].sock, 0x1, msg, len);
+          sendReliableCfg(1 - idx, msg, len);
         }
       }
     }
@@ -718,6 +796,9 @@ void acceptWsClient() {
   mpSlots[target].rxLen = 0;
   mpSlots[target].hasLatestBin = false;
   mpSlots[target].latestBinLen = 0;
+  mpSlots[target].hasPendingW = false;
+  mpSlots[target].pendingW = -1;
+  mpSlots[target].pendingCfg = "";
   int initAv = mpSlots[target].sock.availableForWrite();
   mpSlots[target].maxAvW = initAv > 0 ? static_cast<uint16_t>(initAv) : 0;
 
@@ -729,7 +810,20 @@ void acceptWsClient() {
 
 void flushLatestBin(int idx) {
   MpSlot& sl = mpSlots[idx];
-  if (!sl.active || !sl.hasLatestBin || sl.latestBinLen == 0) return;
+  if (!sl.active) return;
+  if (sl.pendingCfg.length() > 0) {
+    if (wsSendFrame(sl.sock, 0x1, sl.pendingCfg.c_str(), sl.pendingCfg.length(), true)) {
+      sl.pendingCfg = "";
+    }
+  }
+  if (sl.hasPendingW && sl.pendingW >= 0) {
+    char wbuf[36];
+    snprintf(wbuf, sizeof(wbuf), "{\"t\":\"weather\",\"w\":%d}", static_cast<int>(sl.pendingW));
+    if (wsSendFrame(sl.sock, 0x1, wbuf, strlen(wbuf), true)) {
+      sl.hasPendingW = false;
+    }
+  }
+  if (!sl.hasLatestBin || sl.latestBinLen == 0) return;
   int avW = sl.sock.availableForWrite();
   if (avW > static_cast<int>(sl.maxAvW)) sl.maxAvW = static_cast<uint16_t>(avW);
   int need = static_cast<int>(sl.latestBinLen) + 4;

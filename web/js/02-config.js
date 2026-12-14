@@ -155,11 +155,12 @@ const S={
   tripM:0,
   totalM:parseFloat(localStorage.getItem("sr_total_m")||"0")||0,
   noise:null,
-  phases:[0,0,0,0,0]
+  phases:[0,0,0,0,0],
+  trk:{curvMul:1.0,gradeMul:0.85,freqMul:1.0,hillAmpMul:1.0,zoneLen:500,elevOff:6.0}
 };
 let CID="";
 try{CID=sessionStorage.getItem("sr_cid")||"";if(!CID){CID=Math.random().toString(36).slice(2,10);sessionStorage.setItem("sr_cid",CID);}}catch(_){CID=Math.random().toString(36).slice(2,10);}
-const mpNet={ws:null,cid:CID,id:0,role:"",peerPresent:false,peerRole:"",rejected:false,lastTx:0,lastPingTx:0,pingMs:-1,pingAvg:-1,pingMax:0,wsHw:false,musSeq:0,pendingSpawn:false,txSeq:0,rxSeq:-1,rawEchoBusy:false};
+const mpNet={ws:null,cid:CID,id:0,role:"",peerPresent:false,peerRole:"",rejected:false,lastTx:0,lastPingTx:0,pingMs:-1,pingAvg:-1,pingMax:0,wsHw:false,wsSynced:false,wSeq:0,rxWSeq:-1,musSeq:0,pendingSpawn:false,txSeq:0,rxSeq:-1,rawEchoBusy:false};
 const peer={active:false,poseInit:false,culled:false,carIdx:0,paintIdx:0,x:0,y:0,z:0,yaw:0,vx:0,vz:0,pitch:0,roll:0,steer:0,brk:0,lgt:0,spd:0,wheelRot:0,
   tx:0,ty:0,tz:0,tyaw:0,tspd:0,tacc:0,tyawRate:0,tpitch:0,troll:0,tsteer:0,gx:0,gy:0,gz:0,gyaw:0,gspd:0,gacc:0,gyawRate:0,recvAt:0};
 const peerBuf=[];

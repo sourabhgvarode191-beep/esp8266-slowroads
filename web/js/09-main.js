@@ -96,10 +96,10 @@ function placePeerOnGround(){
   const ci=((peer.carIdx|0)%CAR_DEFS.length+CAR_DEFS.length)%CAR_DEFS.length;
   const pDef=CAR_DEFS[ci], hw=pDef.wid*0.42, hl=pDef.len*0.36;
   const nfx=Math.sin(peer.yaw), nfz=Math.cos(peer.yaw), nrx=Math.cos(peer.yaw), nrz=-Math.sin(peer.yaw);
-  const hFL=sampleSurface(peer.x+nfx*hl-nrx*hw, peer.z+nfz*hl-nrz*hw).y;
-  const hFR=sampleSurface(peer.x+nfx*hl+nrx*hw, peer.z+nfz*hl+nrz*hw).y;
-  const hRL=sampleSurface(peer.x-nfx*hl-nrx*hw, peer.z-nfz*hl-nrz*hw).y;
-  const hRR=sampleSurface(peer.x-nfx*hl+nrx*hw, peer.z-nfz*hl+nrz*hw).y;
+  const hFL=getGroundHeight(peer.x+nfx*hl-nrx*hw, peer.z+nfz*hl-nrz*hw);
+  const hFR=getGroundHeight(peer.x+nfx*hl+nrx*hw, peer.z+nfz*hl+nrz*hw);
+  const hRL=getGroundHeight(peer.x-nfx*hl-nrx*hw, peer.z-nfz*hl-nrz*hw);
+  const hRR=getGroundHeight(peer.x-nfx*hl+nrx*hw, peer.z-nfz*hl+nrz*hw);
   peer.y=(hFL+hFR+hRL+hRR)*0.25;
   peer.pitch=-Math.atan2((hFL+hFR)*0.5-(hRL+hRR)*0.5, hl*2);
   peer.roll=Math.atan2((hFR+hRR)*0.5-(hFL+hRL)*0.5, hw*2);
@@ -236,7 +236,7 @@ function updateCam(dt,p){
     const h=S.camIdx===0?2.75:S.camIdx===2?1.85:6.4;
     const aimAhead=S.camIdx===4?12.0:7.5;
     const wantX=p.x-nfx*dist, wantZ=p.z-nfz*dist;
-    const camGround=sampleSurface(wantX,wantZ).y+1.1;
+    const camGround=getGroundHeight(wantX,wantZ)+1.1;
     const wantY=Math.max(p.y+h,camGround);
     const sm=clamp(dt*(S.camIdx===2?10:6.5),0,1);
     cam.x=lerp(cam.x,wantX,sm); cam.y=lerp(cam.y,wantY,sm)+shake; cam.z=lerp(cam.z,wantZ,sm);
@@ -324,8 +324,16 @@ function stepPhysics(dt){
     pinBrk.classList.toggle("on",brakingNow); pinBst.classList.toggle("on",car.boosting);
   }
 
-  const sSurf=sampleSurface(car.x,car.z);
-  car.onRoad=sSurf.onRoad; car.isBridge=sSurf.isBridge; car.s=sSurf.p.s;
+  const sSurf=getSurfaceInfo(car.x,car.z);
+  car.onRoad=sSurf.onRoad; car.isBridge=false; car.s=sSurf.p.s;
+
+  let slopeGx=0, slopeGz=0, slopeGrade=0, offTrac=1.0;
+  if(!car.onRoad){
+    slopeGx=(getGroundHeight(car.x+0.75,car.z)-getGroundHeight(car.x-0.75,car.z))/1.5;
+    slopeGz=(getGroundHeight(car.x,car.z+0.75)-getGroundHeight(car.x,car.z-0.75))/1.5;
+    slopeGrade=Math.hypot(slopeGx,slopeGz);
+    if(slopeGrade>0.28) offTrac=clamp(1.0-(slopeGrade-0.28)/0.18,0,1);
+  }
 
   const fx=Math.sin(car.yaw), fz=Math.cos(car.yaw);
   const rx=Math.cos(car.yaw), rz=-Math.sin(car.yaw);
@@ -335,7 +343,7 @@ function stepPhysics(dt){
   // Speed caps: 120 km/h (33.33 m/s) normal, 186 km/h (51.67 m/s) boosted!
   const topNormal=def.topSpd;
   const topBoost=51.67;
-  const maxSpd=(car.boosting?topBoost:topNormal)*(car.onRoad?1.0:0.62);
+  const maxSpd=(car.boosting?topBoost:topNormal)*(car.onRoad?1.0:(0.58*Math.max(0.25,offTrac)));
   const drag=car.onRoad?(0.045+0.0018*Math.abs(vFwd)):(0.95+0.018*Math.abs(vFwd));
   let acc=0;
 
@@ -347,19 +355,19 @@ function stepPhysics(dt){
     else{vFwd=0; acc=0;}
   }else if(throttle>0){
     const pull=clamp((maxSpd-vFwd)/7.5,0,1);
-    acc=throttle*(def.accel*(car.boosting?1.95:1.0)*pull + drag*clamp(vFwd,0,maxSpd));
+    acc=throttle*offTrac*(def.accel*(car.boosting?1.95:1.0)*pull + drag*clamp(vFwd,0,maxSpd));
     if(vFwd>maxSpd) acc=(maxSpd-vFwd)*3.5;
   }else if(throttle<0){
     if(vFwd>1.2){acc=-26.0; brakingNow=true;}
-    else acc=throttle*12.5;
+    else acc=throttle*offTrac*12.5;
   }
 
   // Gravity along slope + in-gear compression hold (gentle slopes hold steady; steeper hills roll naturally)
   const prevVFwd=vFwd;
   const slopeSin=-Math.sin(car.pitch);
   const brkHold=(brkIn>0 || (autoBrake>0 && Math.abs(vFwd)<=0.4));
-  const gravAcc=(car.grounded && !brkHold)?(-14.5*slopeSin):0;
-  const gearHold=(!throttle && !brkHold && !autoBrake && car.grounded)?(car.onRoad?1.85:2.5):0;
+  const gravAcc=(car.grounded && !brkHold)?(-18.5*slopeSin):0;
+  const gearHold=(!throttle && !brkHold && !autoBrake && car.grounded)?(car.onRoad?1.85:2.2):0;
 
   if(gearHold>0 && Math.abs(vFwd)<0.22 && Math.abs(gravAcc)<=gearHold){
     vFwd=0;
@@ -398,19 +406,31 @@ function stepPhysics(dt){
   const nrx=Math.cos(car.yaw), nrz=-Math.sin(car.yaw);
   car.vx=nfx*vFwd + nrx*vLat;
   car.vz=nfz*vFwd + nrz*vLat;
-  car.x+=car.vx*dt; car.z+=car.vz*dt;
-  car.speed=vFwd;
-  car.wheelRot+=vFwd*dt/0.34;
 
-  const postP=projectToRoad(car.x,car.z);
-  if(postP.isBridge && Math.abs(postP.signedLat)>ROAD_HW-0.55){
-    const sgn=Math.sign(postP.signedLat), lim=ROAD_HW-0.55;
-    car.x=postP.rx+postP.nx*sgn*lim; car.z=postP.rz+postP.nz*sgn*lim;
-    const outVel=car.vx*postP.nx*sgn+car.vz*postP.nz*sgn;
-    if(outVel>0){car.vx-=postP.nx*sgn*outVel*1.1;car.vz-=postP.nz*sgn*outVel*1.1;}
-    car.vx*=0.94; car.vz*=0.94;
-    car.speed=car.vx*nfx+car.vz*nfz;
+  // Prevent climbing very steep off-road slopes (> ~22 deg) and prevent entering deep water
+  if(!car.onRoad && slopeGrade>0.40){
+    const ux=slopeGx/slopeGrade, uz=slopeGz/slopeGrade;
+    const vUp=car.vx*ux+car.vz*uz;
+    if(vUp>0){car.vx-=ux*vUp*1.12;car.vz-=uz*vUp*1.12;}
+    car.vx-=ux*8.0*dt; car.vz-=uz*8.0*dt;
   }
+  const B=BIOMES[S.biomeIdx];
+  const nextX=car.x+car.vx*dt, nextZ=car.z+car.vz*dt;
+  if(B.water){
+    const nextH=getGroundHeight(nextX,nextZ);
+    if(nextH<B.waterY+0.65){
+      const prW=projectToRoad(nextX,nextZ);
+      const tx=(prW.rx-nextX), tz=(prW.rz-nextZ), tl=Math.hypot(tx,tz)||1;
+      const wx=tx/tl, wz=tz/tl;
+      const vOut=car.vx*wx+car.vz*wz;
+      if(vOut<0){car.vx-=wx*vOut*1.2;car.vz-=wz*vOut*1.2;}
+      car.vx+=wx*4.0*dt; car.vz+=wz*4.0*dt;
+    }
+  }
+
+  car.x+=car.vx*dt; car.z+=car.vz*dt;
+  car.speed=car.vx*nfx+car.vz*nfz;
+  car.wheelRot+=car.speed*dt/0.34;
   if(S.obsCol){
     const carR=def.wid*0.48;
     const cx0=Math.floor(car.x/CHUNK_SZ), cz0=Math.floor(car.z/CHUNK_SZ);
@@ -434,12 +454,12 @@ function stepPhysics(dt){
     }
   }
 
-  // 4-wheel surface contact & slope-following suspension (ZERO downhill bouncing!)
+  // 4-wheel surface contact using the SINGLE getGroundHeight(x,z)
   const halfW=def.wid*0.42, halfL=def.len*0.36;
-  const hFL=sampleSurface(car.x+nfx*halfL-nrx*halfW, car.z+nfz*halfL-nrz*halfW).y;
-  const hFR=sampleSurface(car.x+nfx*halfL+nrx*halfW, car.z+nfz*halfL+nrz*halfW).y;
-  const hRL=sampleSurface(car.x-nfx*halfL-nrx*halfW, car.z-nfz*halfL-nrz*halfW).y;
-  const hRR=sampleSurface(car.x-nfx*halfL+nrx*halfW, car.z-nfz*halfL+nrz*halfW).y;
+  const hFL=getGroundHeight(car.x+nfx*halfL-nrx*halfW, car.z+nfz*halfL-nrz*halfW);
+  const hFR=getGroundHeight(car.x+nfx*halfL+nrx*halfW, car.z+nfz*halfL+nrz*halfW);
+  const hRL=getGroundHeight(car.x-nfx*halfL-nrx*halfW, car.z-nfz*halfL-nrz*halfW);
+  const hRR=getGroundHeight(car.x-nfx*halfL+nrx*halfW, car.z-nfz*halfL+nrz*halfW);
   const gY=(hFL+hFR+hRL+hRR)*0.25;
   const gPitch=-Math.atan2((hFL+hFR)*0.5-(hRL+hRR)*0.5, halfL*2);
   const gRoll=Math.atan2((hFR+hRR)*0.5-(hFL+hRL)*0.5, halfW*2);
@@ -458,6 +478,10 @@ function stepPhysics(dt){
     car.vy-=22.0*dt;
     car.y+=car.vy*dt;
     if(car.y<=gY){car.y=gY;car.vy=slopeVy;car.grounded=true;}
+  }
+  if(B.water && car.y<B.waterY+0.25){
+    car.y=B.waterY+0.25;
+    if(car.vy<0)car.vy=0;
   }
 
   // Speed bumper feedback kick
@@ -607,7 +631,9 @@ function render(now){
   gl.enable(gl.CULL_FACE);
   for(const ch of terrainChunks.values()){if(ch){bindWorldVbo(ch.vbo);gl.drawArrays(gl.TRIANGLES,0,ch.count);}}
   gl.disable(gl.CULL_FACE);
+  if(gl.polygonOffset){gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(-2,-2);}
   for(const rc of roadChunks.values()){if(rc){bindWorldVbo(rc.vbo);gl.drawArrays(gl.TRIANGLES,0,rc.count);}}
+  if(gl.polygonOffset)gl.disable(gl.POLYGON_OFFSET_FILL);
 
   if(B.water){
     gl.useProgram(waterProg);
