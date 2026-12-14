@@ -127,7 +127,7 @@ const gl=canvas.getContext("webgl",{antialias:true,alpha:false,powerPreference:"
 if(!gl){document.body.innerHTML="<h2 style='padding:24px;color:#fff'>WebGL is required to play Slow Roads.</h2>";throw new Error("WebGL required");}
 
 const S={
-  seed:4219,
+  seed:1000+((Math.random()*89999)|0),
   biomeIdx:0,
   weatherIdx:0,
   carIdx:0,
@@ -159,9 +159,13 @@ const S={
 };
 let CID="";
 try{CID=sessionStorage.getItem("sr_cid")||"";if(!CID){CID=Math.random().toString(36).slice(2,10);sessionStorage.setItem("sr_cid",CID);}}catch(_){CID=Math.random().toString(36).slice(2,10);}
-const mpNet={ws:null,cid:CID,id:0,role:"",peerPresent:false,peerRole:"",rejected:false,lastTx:0,lastPingTx:0,pingMs:-1,wsHw:false,musSeq:0,pendingSpawn:false};
-const peer={active:false,carIdx:0,paintIdx:0,x:0,y:0,z:0,yaw:0,vx:0,vz:0,pitch:0,roll:0,steer:0,brk:0,lgt:0,spd:0,wheelRot:0,
+const mpNet={ws:null,cid:CID,id:0,role:"",peerPresent:false,peerRole:"",rejected:false,lastTx:0,lastPingTx:0,pingMs:-1,pingAvg:-1,pingMax:0,wsHw:false,musSeq:0,pendingSpawn:false,txSeq:0,rxSeq:-1,rawEchoBusy:false};
+const peer={active:false,poseInit:false,culled:false,carIdx:0,paintIdx:0,x:0,y:0,z:0,yaw:0,vx:0,vz:0,pitch:0,roll:0,steer:0,brk:0,lgt:0,spd:0,wheelRot:0,
   tx:0,ty:0,tz:0,tyaw:0,tspd:0,tacc:0,tyawRate:0,tpitch:0,troll:0,tsteer:0,gx:0,gy:0,gz:0,gyaw:0,gspd:0,gacc:0,gyawRate:0,recvAt:0};
+const peerBuf=[];
+const dbgNet={open:false,simBad:false,simDelay:150,simJitter:50,simDrop:0.05,pktIn:0,pktOut:0,ppsIn:0,ppsOut:0,
+  jitterMs:0,bufDepthMs:95,extrapCount:0,snapCount:0,inGap:false,errM:0,fps:60,rttCur:-1,rttAvg:-1,rttMax:0,
+  lastRecvAt:0,lastSenderTs:0,clockOffset:0,clockInit:false,rawRes:""};
 const isPassenger=()=>mpNet.id===2 && mpNet.role==="pass";
 const isDualDrive=()=>mpNet.peerPresent && (mpNet.role==="host"||mpNet.role==="drive") && (mpNet.peerRole==="host"||mpNet.peerRole==="drive");
 const isPassSyncMusic=()=>mpNet.peerPresent && (mpNet.role==="pass" || mpNet.peerRole==="pass");

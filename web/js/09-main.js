@@ -24,6 +24,15 @@ function bindWorldVbo(vbo){
 }
 
 let lastT=performance.now(), fpsAcc=0, fpsCnt=0, hudAcc=0, lsAcc=0, brakingNow=false;
+let physAccum=0;
+const FIXED_DT=1/60;
+const prevPose={x:2.1,y:0,z:0,yaw:0,pitch:0,roll:0,steer:0,wheelRot:0};
+const renPose={x:2.1,y:0,z:0,yaw:0,pitch:0,roll:0,steer:0,wheelRot:0};
+function savePrevPose(){
+  prevPose.x=car.x; prevPose.y=car.y; prevPose.z=car.z; prevPose.yaw=car.yaw;
+  prevPose.pitch=car.pitch; prevPose.roll=car.roll; prevPose.steer=car.steer; prevPose.wheelRot=car.wheelRot;
+}
+
 const pinW=document.getElementById("pinW"), pinA=document.getElementById("pinA"), pinD=document.getElementById("pinD");
 const pinS=document.getElementById("pinS"), pinBrk=document.getElementById("pinBrk"), pinBst=document.getElementById("pinBst");
 
@@ -33,54 +42,154 @@ function angLerp(a,b,t){
   while(d<-Math.PI)d+=Math.PI*2;
   return a+d*t;
 }
-function updatePeer(dt){
-  if(!peer.active)return;
-  const age=clamp((performance.now()-peer.recvAt)*0.001,0,2.5);
-  const effAcc=peer.gacc*Math.exp(-age*2.2);
-  peer.gspd=clamp(peer.gspd+effAcc*dt,-15,51.67);
 
-  // Curve-aware predictive steering during packet gaps/jitter
-  let effYawRate=peer.gyawRate;
-  if(age>0.06 && Math.abs(peer.gspd)>2.2){
-    const pr=projectToRoad(peer.gx,peer.gz);
-    if(pr.dist<ROAD_HW+2.5){
-      let hErr=Math.atan2(pr.tx,pr.tz)-peer.gyaw;
-      while(hErr>Math.PI)hErr-=Math.PI*2;
-      while(hErr<-Math.PI)hErr+=Math.PI*2;
-      const roadRate=peer.gspd*pr.curv + hErr*2.4;
-      const dropBlend=clamp((age-0.06)*3.2,0,0.92);
-      effYawRate=lerp(peer.gyawRate,roadRate,dropBlend);
-    }else if(age>0.25){
-      effYawRate*=Math.exp(-(age-0.25)*3.0);
+/* ==================== Browser-Cached Online AI Predictor (Zero ESP Load) ==================== */
+const PEER_AI_KEY="sr_peer_ai_v1";
+const peerAi={wCurv:1.0,wHead:1.8,wAcc:0.85,samples:0,emaErr:0,saveTick:0};
+try{
+  const rawAi=localStorage.getItem(PEER_AI_KEY);
+  if(rawAi){
+    const d=JSON.parse(rawAi);
+    if(d&&typeof d.wCurv==="number"){
+      peerAi.wCurv=clamp(d.wCurv,0.3,1.8);
+      peerAi.wHead=clamp(d.wHead,0.4,3.5);
+      peerAi.wAcc=clamp(d.wAcc,0.2,1.3);
+      peerAi.samples=d.samples|0;
+      peerAi.emaErr=d.emaErr||0;
     }
   }
+}catch(_){}
+function savePeerAi(){
+  try{localStorage.setItem(PEER_AI_KEY,JSON.stringify({wCurv:peerAi.wCurv,wHead:peerAi.wHead,wAcc:peerAi.wAcc,samples:peerAi.samples,emaErr:peerAi.emaErr}));}catch(_){}
+}
+function resetPeerAi(){
+  peerAi.wCurv=1.0; peerAi.wHead=1.8; peerAi.wAcc=0.85; peerAi.samples=0; peerAi.emaErr=0;
+  try{localStorage.removeItem(PEER_AI_KEY);}catch(_){}
+  toast("Browser AI Predictor Reset");
+}
+function learnPeerAi(prev,curr){
+  const dt=(curr.senderTs-prev.senderTs)*0.001;
+  if(dt<0.015||dt>0.25||Math.abs(prev.speed)<2.5)return;
+  const pr=projectToRoad(prev.x,prev.z);
+  if(pr.dist>ROAD_HW+3.0)return;
+  let hErr=Math.atan2(pr.tx,pr.tz)-prev.yaw;
+  while(hErr>Math.PI)hErr-=Math.PI*2;
+  while(hErr<-Math.PI)hErr+=Math.PI*2;
+  const cTerm=prev.speed*pr.curv;
+  const predYr=cTerm*peerAi.wCurv + hErr*peerAi.wHead;
+  const eYr=clamp(curr.yawRate-predYr,-1.5,1.5);
+  const norm=1.0+cTerm*cTerm+hErr*hErr;
+  const lr=0.035;
+  peerAi.wCurv=clamp(peerAi.wCurv+lr*eYr*cTerm/norm,0.3,1.8);
+  peerAi.wHead=clamp(peerAi.wHead+lr*eYr*hErr/norm,0.4,3.5);
+  const predSpd=clamp(prev.speed+prev.acc*peerAi.wAcc*dt,-15,51.67);
+  const eSpd=clamp(curr.speed-predSpd,-5,5);
+  peerAi.wAcc=clamp(peerAi.wAcc+0.02*eSpd*prev.acc*dt,0.2,1.3);
+  peerAi.samples++;
+  peerAi.emaErr=lerp(peerAi.emaErr,Math.abs(eYr)*57.3,0.1);
+  if((++peerAi.saveTick%40)===0)savePeerAi();
+}
+if(typeof addEventListener==="function")addEventListener("pagehide",savePeerAi);
 
-  const gMid=peer.gyaw+effYawRate*dt*0.5;
-  peer.gx+=Math.sin(gMid)*peer.gspd*dt;
-  peer.gz+=Math.cos(gMid)*peer.gspd*dt;
-  peer.gyaw+=effYawRate*dt;
+/* ==================== Stage 4: Adaptive Snapshot Interpolation + Bounded Extrapolation ==================== */
+function placePeerOnGround(){
+  const ci=((peer.carIdx|0)%CAR_DEFS.length+CAR_DEFS.length)%CAR_DEFS.length;
+  const pDef=CAR_DEFS[ci], hw=pDef.wid*0.42, hl=pDef.len*0.36;
+  const nfx=Math.sin(peer.yaw), nfz=Math.cos(peer.yaw), nrx=Math.cos(peer.yaw), nrz=-Math.sin(peer.yaw);
+  const hFL=sampleSurface(peer.x+nfx*hl-nrx*hw, peer.z+nfz*hl-nrz*hw).y;
+  const hFR=sampleSurface(peer.x+nfx*hl+nrx*hw, peer.z+nfz*hl+nrz*hw).y;
+  const hRL=sampleSurface(peer.x-nfx*hl-nrx*hw, peer.z-nfz*hl-nrz*hw).y;
+  const hRR=sampleSurface(peer.x-nfx*hl+nrx*hw, peer.z-nfz*hl+nrz*hw).y;
+  peer.y=(hFL+hFR+hRL+hRR)*0.25;
+  peer.pitch=-Math.atan2((hFL+hFR)*0.5-(hRL+hRR)*0.5, hl*2);
+  peer.roll=Math.atan2((hFR+hRR)*0.5-(hFL+hRL)*0.5, hw*2);
+}
 
-  peer.spd=lerp(peer.spd,peer.gspd,clamp(dt*12,0,1));
-  const rMid=peer.yaw+effYawRate*dt*0.5;
-  peer.x+=Math.sin(rMid)*peer.spd*dt;
-  peer.z+=Math.cos(rMid)*peer.spd*dt;
-  peer.yaw=angLerp(peer.yaw+effYawRate*dt, peer.gyaw, clamp(dt*9.0,0,0.45));
+function updatePeer(now,dt){
+  if(!peer.active||peerBuf.length===0)return;
+  const renderTime=(dbgNet.clockInit?(now-dbgNet.clockOffset):now)-dbgNet.bufDepthMs;
 
-  const errBlend=clamp(dt*8.5,0,0.45);
-  peer.x+=(peer.gx-peer.x)*errBlend;
-  peer.z+=(peer.gz-peer.z)*errBlend;
+  while(peerBuf.length>2 && peerBuf[1].senderTs<renderTime-350){
+    peerBuf.shift();
+  }
+
+  let tgtX=peerBuf[0].x, tgtZ=peerBuf[0].z, tgtYaw=peerBuf[0].yaw, tgtSpd=peerBuf[0].speed, tgtSteer=peerBuf[0].steer;
+  const last=peerBuf[peerBuf.length-1];
+
+  if(peerBuf.length>=2 && renderTime<=last.senderTs){
+    dbgNet.inGap=false;
+    let i=0;
+    while(i<peerBuf.length-2 && peerBuf[i+1].senderTs<renderTime)i++;
+    const s0=peerBuf[i], s1=peerBuf[i+1];
+    const span=Math.max(0.005,(s1.senderTs-s0.senderTs)*0.001);
+    const u=clamp((renderTime-s0.senderTs)*0.001/span,0,1);
+    const u2=u*u, u3=u2*u;
+    const h00=2*u3-3*u2+1, h10=u3-2*u2+u, h01=-2*u3+3*u2, h11=u3-u2;
+    const v0x=Math.sin(s0.yaw)*s0.speed, v0z=Math.cos(s0.yaw)*s0.speed;
+    const v1x=Math.sin(s1.yaw)*s1.speed, v1z=Math.cos(s1.yaw)*s1.speed;
+    tgtX=h00*s0.x + h10*span*v0x + h01*s1.x + h11*span*v1x;
+    tgtZ=h00*s0.z + h10*span*v0z + h01*s1.z + h11*span*v1z;
+    tgtYaw=angLerp(s0.yaw,s1.yaw,u);
+    tgtSpd=lerp(s0.speed,s1.speed,u);
+    tgtSteer=lerp(s0.steer,s1.steer,u);
+  }else if(renderTime<=peerBuf[0].senderTs){
+    dbgNet.inGap=false;
+  }else{
+    // Emergency extrapolation only when buffer is empty, capped at 200ms then eased out
+    if(!dbgNet.inGap){dbgNet.inGap=true;dbgNet.extrapCount++;}
+    const extra=Math.max(0,(renderTime-last.senderTs)*0.001);
+    const simExtra=Math.min(extra,0.200);
+    let px=last.x, pz=last.z, pyaw=last.yaw, pspd=last.speed;
+    const steps=Math.max(1,Math.ceil(simExtra/0.025));
+    const sdt=simExtra/steps;
+    for(let k=0;k<steps;k++){
+      let yr=last.yawRate;
+      if(Math.abs(pspd)>2.5){
+        const pr=projectToRoad(px,pz);
+        if(pr.dist<ROAD_HW+3.0){
+          let hErr=Math.atan2(pr.tx,pr.tz)-pyaw;
+          while(hErr>Math.PI)hErr-=Math.PI*2;
+          while(hErr<-Math.PI)hErr+=Math.PI*2;
+          const aiYr=pspd*pr.curv*peerAi.wCurv + hErr*peerAi.wHead;
+          yr=lerp(last.yawRate,aiYr,0.65);
+        }
+      }
+      pspd=clamp(pspd+last.acc*peerAi.wAcc*sdt,-15,51.67);
+      const mid=pyaw+yr*sdt*0.5;
+      px+=Math.sin(mid)*pspd*sdt;
+      pz+=Math.cos(mid)*pspd*sdt;
+      pyaw+=yr*sdt;
+    }
+    if(extra>0.200)pspd*=Math.exp(-(extra-0.200)*6.0);
+    tgtX=px; tgtZ=pz; tgtYaw=pyaw; tgtSpd=pspd; tgtSteer=last.steer;
+  }
+
+  const errDist=Math.hypot(tgtX-peer.x,tgtZ-peer.z);
+  dbgNet.errM=errDist;
+  if(!peer.poseInit||errDist>10.0){
+    if(peer.poseInit&&errDist>10.0)dbgNet.snapCount++;
+    peer.x=tgtX; peer.z=tgtZ; peer.yaw=tgtYaw; peer.spd=tgtSpd; peer.steer=tgtSteer;
+    peer.poseInit=true;
+  }else{
+    const blend=1-Math.exp(-dt/0.12);
+    peer.x=lerp(peer.x,tgtX,blend);
+    peer.z=lerp(peer.z,tgtZ,blend);
+    peer.yaw=angLerp(peer.yaw,tgtYaw,blend);
+    peer.spd=lerp(peer.spd,tgtSpd,clamp(dt*12,0,1));
+    peer.steer=lerp(peer.steer,tgtSteer,clamp(dt*12,0,1));
+  }
   peer.vx=Math.sin(peer.yaw)*peer.spd;
   peer.vz=Math.cos(peer.yaw)*peer.spd;
 
-  const sSurf=sampleSurface(peer.x,peer.z);
-  const tgtY=(Math.abs(sSurf.y-peer.ty)<1.1)?sSurf.y:peer.ty;
-  peer.y=lerp(peer.y,tgtY,clamp(dt*18,0,1));
-  peer.pitch=lerp(peer.pitch,peer.tpitch,clamp(dt*12,0,1));
-  peer.roll=lerp(peer.roll,peer.troll,clamp(dt*12,0,1));
-  peer.steer=lerp(peer.steer,peer.tsteer,clamp(dt*12,0,1));
-  peer.wheelRot+=peer.spd*dt/0.34;
+  const peerDist=Math.hypot(peer.x-car.x,peer.z-car.z);
+  peer.culled=!isPassenger() && (peerDist>S.drawRad*CHUNK_SZ);
+  if(!peer.culled){
+    placePeerOnGround();
+    const wRad=peer.carIdx===2?0.42:0.34;
+    peer.wheelRot+=peer.spd*dt/wRad;
+  }
 }
-function stepEffectsAndCam(dt,throttle,spdAbs,vLat,halfW,halfL,nfx,nfz,nrx,nrz,W){
+function stepEffects(dt,throttle,spdAbs,vLat,halfW,halfL,nfx,nfz,nrx,nrz,W){
   if(S.fxLevel>0 && car.grounded && ((spdAbs>4.5 && (!car.onRoad || Math.abs(vLat)>3.6)) || car.boosting)){
     if(Math.random()<(car.boosting?0.85:0.55)){
       const side=Math.random()<0.5?-halfW:halfW;
@@ -104,40 +213,40 @@ function stepEffectsAndCam(dt,throttle,spdAbs,vLat,halfW,halfL,nfx,nfz,nrx,nrz,W
   S.tripM+=distStep; S.totalM+=distStep;
   lsAcc+=dt;
   if(lsAcc>=5.0 && distStep>0.001){lsAcc=0;localStorage.setItem("sr_total_m",String(S.totalM));}
+  updateAudio(spdAbs, Math.max(0,throttle), car.onRoad, car.boosting, W.rain>0);
+}
 
-  const spdRatio=clamp(spdAbs/51.67,0,1);
+function updateCam(dt,p){
+  const spdAbs=Math.abs(car.speed), spdRatio=clamp(spdAbs/51.67,0,1);
   const shake=spdAbs>36?((Math.random()-0.5)*0.015*spdRatio):0;
+  const nfx=Math.sin(p.yaw), nfz=Math.cos(p.yaw);
   if(S.camIdx===1){
     const pass=isPassenger();
     const sx=pass?-driverSeatX():driverSeatX();
-    const eye=carLocalToWorldInto(_camEye,sx, 1.08+car.bumpSusp*0.2+shake, -0.05, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
-    const gaze=carLocalToWorldInto(_camGaze,sx + (pass?0:car.steer*4.8), 0.96, 26.0, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
+    const eye=carLocalToWorldInto(_camEye,sx, 1.08+car.bumpSusp*0.2+shake, -0.05, p.x, p.y+0.04, p.z, p.yaw, p.pitch, p.roll);
+    const gaze=carLocalToWorldInto(_camGaze,sx + (pass?0:p.steer*4.8), 0.96, 26.0, p.x, p.y+0.04, p.z, p.yaw, p.pitch, p.roll);
     cam.x=eye[0]; cam.y=eye[1]; cam.z=eye[2];
     cam.tx=gaze[0]; cam.ty=gaze[1]; cam.tz=gaze[2];
   }else if(S.camIdx===3){
-    const eye=carLocalToWorldInto(_camEye,0, 1.24, 0.45, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
-    const gaze=carLocalToWorldInto(_camGaze,0, 1.05, 25.0, car.x, car.y+0.04, car.z, car.yaw, car.pitch, car.roll);
+    const eye=carLocalToWorldInto(_camEye,0, 1.24, 0.45, p.x, p.y+0.04, p.z, p.yaw, p.pitch, p.roll);
+    const gaze=carLocalToWorldInto(_camGaze,0, 1.05, 25.0, p.x, p.y+0.04, p.z, p.yaw, p.pitch, p.roll);
     cam.x=eye[0]; cam.y=eye[1]; cam.z=eye[2]; cam.tx=gaze[0]; cam.ty=gaze[1]; cam.tz=gaze[2];
   }else{
     const dist=S.camIdx===0?(7.8+spdRatio*1.9):S.camIdx===2?5.4:15.5;
     const h=S.camIdx===0?2.75:S.camIdx===2?1.85:6.4;
     const aimAhead=S.camIdx===4?12.0:7.5;
-    const wantX=car.x-nfx*dist, wantZ=car.z-nfz*dist;
+    const wantX=p.x-nfx*dist, wantZ=p.z-nfz*dist;
     const camGround=sampleSurface(wantX,wantZ).y+1.1;
-    const wantY=Math.max(car.y+h,camGround);
+    const wantY=Math.max(p.y+h,camGround);
     const sm=clamp(dt*(S.camIdx===2?10:6.5),0,1);
     cam.x=lerp(cam.x,wantX,sm); cam.y=lerp(cam.y,wantY,sm)+shake; cam.z=lerp(cam.z,wantZ,sm);
-    cam.tx=lerp(cam.tx,car.x+nfx*aimAhead,clamp(dt*11,0,1));
-    cam.ty=lerp(cam.ty,car.y+1.0,clamp(dt*11,0,1));
-    cam.tz=lerp(cam.tz,car.z+nfz*aimAhead,clamp(dt*11,0,1));
+    cam.tx=lerp(cam.tx,p.x+nfx*aimAhead,clamp(dt*11,0,1));
+    cam.ty=lerp(cam.ty,p.y+1.0,clamp(dt*11,0,1));
+    cam.tz=lerp(cam.tz,p.z+nfz*aimAhead,clamp(dt*11,0,1));
   }
-
-  updateAudio(spdAbs, Math.max(0,throttle), car.onRoad, car.boosting, W.rain>0);
-  sendCarState();
 }
 
 function stepPhysics(dt){
-  updatePeer(dt);
   const W=WEATHERS[S.weatherIdx];
   if(isPassenger()){
     const vDef=CAR_DEFS[peer.active?peer.carIdx:S.carIdx];
@@ -151,7 +260,7 @@ function stepPhysics(dt){
     }
     const nfx=Math.sin(car.yaw), nfz=Math.cos(car.yaw), nrx=Math.cos(car.yaw), nrz=-Math.sin(car.yaw);
     const spdAbs=Math.abs(car.speed);
-    stepEffectsAndCam(dt,spdAbs>2?0.35:0,spdAbs,0,vDef.wid*0.42,vDef.len*0.36,nfx,nfz,nrx,nrz,W);
+    stepEffects(dt,spdAbs>2?0.35:0,spdAbs,0,vDef.wid*0.42,vDef.len*0.36,nfx,nfz,nrx,nrz,W);
     return;
   }
 
@@ -323,27 +432,6 @@ function stepPhysics(dt){
         }
       }
     }
-    if(isDualDrive() && peer.active){
-      const pDef=CAR_DEFS[peer.carIdx];
-      const myR=def.wid*0.46, pR=pDef.wid*0.46, minCD=myR+pR;
-      const myOff=def.len*0.26, pOff=pDef.len*0.26;
-      const pfx=Math.sin(peer.yaw), pfz=Math.cos(peer.yaw);
-      for(const s1 of [-myOff,myOff]){
-        for(const s2 of [-pOff,pOff]){
-          const c1x=car.x+nfx*s1, c1z=car.z+nfz*s1;
-          const c2x=peer.x+pfx*s2, c2z=peer.z+pfz*s2;
-          const ox=c1x-c2x, oz=c1z-c2z, d2=ox*ox+oz*oz;
-          if(d2<minCD*minCD && d2>1e-5){
-            const d=Math.sqrt(d2), nx=ox/d, nz=oz/d, ov=minCD-d;
-            car.x+=nx*ov*0.65; car.z+=nz*ov*0.65;
-            const vn=(car.vx-peer.vx)*nx+(car.vz-peer.vz)*nz;
-            if(vn<0){car.vx-=nx*vn*0.85;car.vz-=nz*vn*0.85;}
-            car.vx*=0.86; car.vz*=0.86;
-            car.speed=car.vx*nfx+car.vz*nfz;
-          }
-        }
-      }
-    }
   }
 
   // 4-wheel surface contact & slope-following suspension (ZERO downhill bouncing!)
@@ -380,7 +468,7 @@ function stepPhysics(dt){
   const dynRoll=clamp(yawRate*vFwd*0.0052,-0.10,0.10);
   car.pitch=lerp(car.pitch, gPitch+dynPitch, clamp(dt*12,0,1));
   car.roll=lerp(car.roll, gRoll+dynRoll, clamp(dt*12,0,1));
-  stepEffectsAndCam(dt,throttle,spdAbs,vLat,halfW,halfL,nfx,nfz,nrx,nrz,W);
+  stepEffects(dt,throttle,spdAbs,vLat,halfW,halfL,nfx,nfz,nrx,nrz,W);
 }
 
 const _camEye=new Float32Array(3), _camGaze=new Float32Array(3), _wPt=new Float32Array(3);
@@ -433,9 +521,32 @@ function updateChunks(){
 }
 
 function render(now){
-  const dt=Math.min(0.05,(now-lastT)*0.001);
+  const dt=Math.min(0.10,Math.max(0,(now-lastT)*0.001));
   lastT=now;
-  stepPhysics(dt);
+  updatePeer(now,dt);
+
+  if(isPassenger()){
+    stepPhysics(dt);
+    renPose.x=car.x; renPose.y=car.y; renPose.z=car.z; renPose.yaw=car.yaw;
+    renPose.pitch=car.pitch; renPose.roll=car.roll; renPose.steer=car.steer; renPose.wheelRot=car.wheelRot;
+  }else{
+    physAccum+=dt;
+    while(physAccum>=FIXED_DT){
+      savePrevPose();
+      stepPhysics(FIXED_DT);
+      physAccum-=FIXED_DT;
+    }
+    const alpha=physAccum/FIXED_DT;
+    renPose.x=lerp(prevPose.x,car.x,alpha);
+    renPose.y=lerp(prevPose.y,car.y,alpha);
+    renPose.z=lerp(prevPose.z,car.z,alpha);
+    renPose.yaw=angLerp(prevPose.yaw,car.yaw,alpha);
+    renPose.pitch=lerp(prevPose.pitch,car.pitch,alpha);
+    renPose.roll=lerp(prevPose.roll,car.roll,alpha);
+    renPose.steer=lerp(prevPose.steer,car.steer,alpha);
+    renPose.wheelRot=lerp(prevPose.wheelRot,car.wheelRot,alpha);
+  }
+  updateCam(dt,renPose);
   updateChunks();
 
   const B=BIOMES[S.biomeIdx], W=WEATHERS[S.weatherIdx], asp=viewW/viewH;
@@ -447,7 +558,7 @@ function render(now){
 
   let upX=0, upY=1, upZ=0;
   if(S.camIdx===1){
-    const rRoll=car.roll*0.45, rx=Math.cos(car.yaw), rz=-Math.sin(car.yaw);
+    const rRoll=renPose.roll*0.45, rx=Math.cos(renPose.yaw), rz=-Math.sin(renPose.yaw);
     upX=rx*Math.sin(rRoll); upY=Math.cos(rRoll); upZ=rz*Math.sin(rRoll);
   }
   mat4Look(mView,cam.x,cam.y,cam.z,cam.tx,cam.ty,cam.tz,upX,upY,upZ);
@@ -484,10 +595,10 @@ function render(now){
   gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.useProgram(worldProg);
   const sunL=Math.hypot(B.sunDir[0],B.sunDir[1],B.sunDir[2])||1, sdx=B.sunDir[0]/sunL, sdy=B.sunDir[1]/sunL, sdz=B.sunDir[2]/sunL;
   const lOn=(isPassenger()&&peer.active)?(peer.lgt?1.0:0.0):((S.lightsManual!==null?S.lightsManual:!!(B.lights||W.rain))?1.0:0.0);
-  const cfx=Math.sin(car.yaw), cfz=Math.cos(car.yaw);
+  const cfx=Math.sin(renPose.yaw), cfz=Math.cos(renPose.yaw);
 
   gl.uniformMatrix4fv(wLoc.uVP,false,mVP); gl.uniformMatrix4fv(wLoc.uModel,false,mIdent);
-  gl.uniform3f(wLoc.uCamPos,cam.x,cam.y,cam.z); gl.uniform3f(wLoc.uCarPos,car.x,car.y,car.z); gl.uniform3f(wLoc.uCarFwd,cfx,0,cfz);
+  gl.uniform3f(wLoc.uCamPos,cam.x,cam.y,cam.z); gl.uniform3f(wLoc.uCarPos,renPose.x,renPose.y,renPose.z); gl.uniform3f(wLoc.uCarFwd,cfx,0,cfz);
   gl.uniform3f(wLoc.uSunDir,sdx,sdy,sdz); gl.uniform3fv(wLoc.uSunCol,_sunCol); gl.uniform3fv(wLoc.uSkyAmb,_skyAmb);
   gl.uniform3fv(wLoc.uGndAmb,_gndAmb); gl.uniform3fv(wLoc.uFogCol,_fogCol); gl.uniform1f(wLoc.uFogDens,fogDens);
   gl.uniform1f(wLoc.uHeadlight,lOn); gl.uniform1f(wLoc.uEmissive,0.0); gl.uniform1f(wLoc.uWet,S.shadowsOn?W.wet:0.0);
@@ -543,17 +654,17 @@ function render(now){
 
   if(S.camIdx===1){
     gl.disable(gl.CULL_FACE);
-    mat4TRS(mModel,car.x,car.y+0.04,car.z,car.yaw,car.pitch,car.roll);
+    mat4TRS(mModel,renPose.x,renPose.y+0.04,renPose.z,renPose.yaw,renPose.pitch,renPose.roll);
     gl.uniformMatrix4fv(wLoc.uModel,false,mModel); gl.uniform1f(wLoc.uEmissive,0.12);
     bindWorldVbo(carCabinMesh.vbo); gl.drawArrays(gl.TRIANGLES,0,carCabinMesh.count);
 
     const sx=driverSeatX();
-    const swPos=carLocalToWorldInto(_wPt,sx,0.80,0.42,car.x,car.y+0.04,car.z,car.yaw,car.pitch,car.roll);
-    mat4TRS(mModel,swPos[0],swPos[1],swPos[2],car.yaw,car.pitch-0.38,car.roll-car.steer*2.8);
+    const swPos=carLocalToWorldInto(_wPt,sx,0.80,0.42,renPose.x,renPose.y+0.04,renPose.z,renPose.yaw,renPose.pitch,renPose.roll);
+    mat4TRS(mModel,swPos[0],swPos[1],swPos[2],renPose.yaw,renPose.pitch-0.38,renPose.roll-renPose.steer*2.8);
     gl.uniformMatrix4fv(wLoc.uModel,false,mModel);
     bindWorldVbo(steerWheelMesh.vbo); gl.drawArrays(gl.TRIANGLES,0,steerWheelMesh.count);
 
-    mat4TRS(mModel,car.x,car.y+0.04,car.z,car.yaw,car.pitch,car.roll);
+    mat4TRS(mModel,renPose.x,renPose.y+0.04,renPose.z,renPose.yaw,renPose.pitch,renPose.roll);
     gl.uniformMatrix4fv(wLoc.uModel,false,mModel);
     gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
     gl.uniform1f(wLoc.uEmissive,0.45); gl.uniform1f(wLoc.uAlpha,0.16);
@@ -561,10 +672,11 @@ function render(now){
     gl.depthMask(true); gl.disable(gl.BLEND); gl.uniform1f(wLoc.uAlpha,1.0);
   }else if(S.camIdx!==3){
     const ci=(isPassenger()&&peer.active)?peer.carIdx:S.carIdx;
-    drawExtCar(car.x,car.y,car.z,car.yaw,car.pitch,car.roll,car.steer,car.wheelRot,brakingNow,lOn>0.5?1.0:0.25,ci,carShadowMesh,carBodyMesh,carBrakeMesh,carHeadMesh,wheelMesh);
+    drawExtCar(renPose.x,renPose.y,renPose.z,renPose.yaw,renPose.pitch,renPose.roll,renPose.steer,renPose.wheelRot,brakingNow,lOn>0.5?1.0:0.25,ci,carShadowMesh,carBodyMesh,carBrakeMesh,carHeadMesh,wheelMesh);
   }
 
-  if(isDualDrive()&&peer.active){
+  // Render remote car ONLY inside draw distance (culled when far, distance shown on HUD)
+  if(isDualDrive()&&peer.active&&!peer.culled){
     ensurePeerMeshes(peer.carIdx,peer.paintIdx);
     drawExtCar(peer.x,peer.y,peer.z,peer.yaw,peer.pitch,peer.roll,peer.steer,peer.wheelRot,!!peer.brk,peer.lgt?1.0:0.25,peer.carIdx,peerMeshes.shadow,peerMeshes.body,peerMeshes.brake,peerMeshes.head,peerMeshes.wheel);
   }
@@ -572,6 +684,7 @@ function render(now){
   fpsAcc+=dt; fpsCnt++; hudAcc+=dt;
   if(fpsAcc>=0.35){
     const fps=Math.round(fpsCnt/fpsAcc);
+    dbgNet.fps=fps;
     elFps.textContent=fps+" fps";
     if(mpNet.pingMs>=0){
       elMiniPing.style.display="";
@@ -591,6 +704,21 @@ function render(now){
       const dir=(dx*Math.sin(car.yaw)+dz*Math.cos(car.yaw))>=0?"▲":"▼";
       elMiniPeer.style.display="";
       elMiniPeer.textContent=(mpNet.id===1?"P2 ":"P1 ")+(d<1000?Math.round(d)+"m ":(d/1000).toFixed(2)+"km ")+dir;
+    }
+    if(dbgNet.open){
+      const eR=document.getElementById("dbgRtt"), eP=document.getElementById("dbgPps"), eJ=document.getElementById("dbgJit");
+      const eB=document.getElementById("dbgBuf"), eX=document.getElementById("dbgExt"), eS=document.getElementById("dbgSnp");
+      const eEr=document.getElementById("dbgErr"), eF=document.getElementById("dbgFps"), eAi=document.getElementById("dbgAi"), eCu=document.getElementById("dbgCull");
+      if(eR)eR.textContent=dbgNet.rttCur>=0?`${dbgNet.rttCur}/${Math.round(dbgNet.rttAvg)}/${dbgNet.rttMax}ms`:"--";
+      if(eP)eP.textContent=`${dbgNet.ppsIn}/${dbgNet.ppsOut}`;
+      if(eJ)eJ.textContent=dbgNet.jitterMs.toFixed(1)+" ms";
+      if(eB)eB.textContent=`${Math.round(dbgNet.bufDepthMs)}ms (${peerBuf.length})`;
+      if(eX)eX.textContent=String(dbgNet.extrapCount);
+      if(eS)eS.textContent=String(dbgNet.snapCount);
+      if(eEr)eEr.textContent=dbgNet.errM.toFixed(2)+" m";
+      if(eF)eF.textContent=String(dbgNet.fps);
+      if(eAi)eAi.textContent=`${peerAi.samples} (${peerAi.emaErr.toFixed(1)}°)`;
+      if(eCu)eCu.textContent=peer.active?(peer.culled?"Culled (>RD)":"Visible"):"No Peer";
     }
   }
   requestAnimationFrame(render);
@@ -619,12 +747,16 @@ function drawExtCar(x,y,z,yaw,pitch,roll,steer,wheelRot,brkOn,lgtEm,ci,shM,bdM,b
   }
 }
 
+document.getElementById("btnRawEcho").onclick=runRawEchoTest;
+document.getElementById("btnResetAi").onclick=resetPeerAi;
+
 /* ==================== Boot ==================== */
 try{const sc=localStorage.getItem("sr_shared_cfg");if(sc)applySharedCfg(JSON.parse(sc),true);}catch(_){}
 try{const lc=localStorage.getItem("sr_local_cfg")||localStorage.getItem("sr_cfg");if(lc)applyLocalCfg(JSON.parse(lc),true);}catch(_){}
 resize();
 buildVehicleMeshes();
 initWorld(S.seed);
+savePrevPose();
 syncDrawer();
 syncFsUi();
 syncMpUi();

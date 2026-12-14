@@ -71,6 +71,7 @@
           <span><span class="kbd">F</span> Assist</span>
           <span><span class="kbd">P</span> Music</span>
           <span><span class="kbd">G</span> Full</span>
+          <span><span class="kbd">O</span> NetDbg</span>
           <span><span class="kbd">5</span> UI</span>
         </div>
       </div>
@@ -88,6 +89,7 @@
       <button class="btn" id="btnFs">⛶ Full <span class="kbd">G</span></button>
       <button class="btn" id="btnReset">Road <span class="kbd">R</span></button>
       <button class="btn" id="btnNew">Seed <span class="kbd">N</span></button>
+      <button class="btn" id="btnNetDbg">Net <span class="kbd">O</span></button>
       <button class="btn" id="btnSet">⚙ Settings</button>
     </div>
   </div>
@@ -231,13 +233,39 @@
 </div>
 
 <!-- Minimal Bottom Telemetry -->
-<div class="mini-bar" id="miniBar" title="Press 5 or tap for menu">
+<div class="mini-bar" id="miniBar" title="Press 5 / tap for menu · Long-press for Net Debug">
   <div><span class="mini-spd" id="spd">0</span><span class="mini-unit">km/h</span></div>
   <span class="mini-km">Trip <b id="trip">0.00</b> km</span>
   <span class="mini-km">Total <b id="totalKm">0.0</b> km</span>
   <span class="mini-km" id="miniMeta">Meadow · Clear</span>
   <span class="mini-km" id="miniPing" style="display:none;color:#8ee8b5"></span>
   <span class="mini-km" id="miniPeer" style="display:none;color:var(--acc);font-weight:700"></span>
+</div>
+
+<!-- Stage 0 / Stage 5 Netcode Debug & Simulator Overlay (Toggle: O or long-press miniBar) -->
+<div class="panel dbg-hud" id="dbgHud">
+  <div class="dbg-head">
+    <span>NETCODE &amp; AI PREDICTOR (O)</span>
+    <button class="btn" id="btnDbgClose" style="padding:2px 7px;font-size:10px">✕</button>
+  </div>
+  <div class="dbg-grid" id="dbgStats">
+    <span>RTT: <b id="dbgRtt">--</b></span>
+    <span>Pkt/s: <b id="dbgPps">0/0</b></span>
+    <span>Jitter: <b id="dbgJit">0.0 ms</b></span>
+    <span>J-Buf: <b id="dbgBuf">95ms (0)</b></span>
+    <span>Extrap: <b id="dbgExt">0</b></span>
+    <span>Snaps: <b id="dbgSnp">0</b></span>
+    <span>Err: <b id="dbgErr">0.00 m</b></span>
+    <span>FPS: <b id="dbgFps">60</b></span>
+    <span>AI Model: <b id="dbgAi">0 samp</b></span>
+    <span>Render: <b id="dbgCull">Local</b></span>
+  </div>
+  <div class="dbg-acts">
+    <button class="btn" id="btnRawEcho" style="padding:4px 8px;font-size:10px">Raw Echo Test</button>
+    <button class="btn" id="btnSimBad" style="padding:4px 8px;font-size:10px">Sim Bad Net: OFF</button>
+    <button class="btn" id="btnResetAi" style="padding:4px 8px;font-size:10px">Reset AI</button>
+  </div>
+  <div id="dbgEchoOut" style="font-size:10px;color:#8ee8b5"></div>
 </div>
 
 <div class="toast" id="toast"></div>

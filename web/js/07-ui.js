@@ -34,6 +34,7 @@ addEventListener("keydown",e=>{
   else if(k==="KeyN")newWorld();
   else if(k==="KeyG")toggleFs();
   else if(k==="KeyH")toggleMiniBar();
+  else if(k==="KeyO"||k==="Backquote")toggleNetDbg();
   if(!S.muted&&!aud.ctx)initAudio();
 });
 addEventListener("keyup",e=>{keys[e.code]=false;});
@@ -363,9 +364,34 @@ document.getElementById("btnFs").onclick=toggleFs;
 document.getElementById("btnSetFs").onclick=toggleFs;
 document.getElementById("btnReset").onclick=()=>{if(!isPassenger()){resetToRoad();toast("Returned to road");}};
 document.getElementById("btnNew").onclick=newWorld;
+const elDbgHud=document.getElementById("dbgHud");
+function toggleNetDbg(){
+  dbgNet.open=!dbgNet.open;
+  if(elDbgHud)elDbgHud.classList.toggle("open",dbgNet.open);
+  const b=document.getElementById("btnNetDbg");
+  if(b)b.classList.toggle("on",dbgNet.open);
+}
+document.getElementById("btnNetDbg").onclick=toggleNetDbg;
+document.getElementById("btnDbgClose").onclick=toggleNetDbg;
+document.getElementById("btnSimBad").onclick=()=>{
+  dbgNet.simBad=!dbgNet.simBad;
+  const b=document.getElementById("btnSimBad");
+  b.textContent="Sim Bad Net: "+(dbgNet.simBad?"ON (150ms±50, 5%)":"OFF");
+  b.classList.toggle("on",dbgNet.simBad);
+  toast(dbgNet.simBad?"Bad Network Sim ON":"Bad Network Sim OFF");
+};
 document.getElementById("btnSet").onclick=()=>{elDrawer.classList.toggle("open");if(elDrawer.classList.contains("open"))fetchMp3List();};
 document.getElementById("btnCloseSet").onclick=()=>elDrawer.classList.remove("open");
-elMiniBar.onclick=toggleUi;
+{
+  let lpTmr=0, lpFired=false;
+  elMiniBar.addEventListener("pointerdown",()=>{
+    lpFired=false; clearTimeout(lpTmr);
+    lpTmr=setTimeout(()=>{lpFired=true;toggleNetDbg();},650);
+  });
+  elMiniBar.addEventListener("pointerup",()=>clearTimeout(lpTmr));
+  elMiniBar.addEventListener("pointercancel",()=>clearTimeout(lpTmr));
+  elMiniBar.onclick=()=>{if(!lpFired)toggleUi();lpFired=false;};
+}
 
 document.getElementById("segSide").onclick=e=>{
   const s=e.target.dataset.s; if(s===undefined)return;

@@ -45,6 +45,10 @@ struct MpSlot {
   bool active;
   uint8_t txFails;
   uint32_t lastSeenMs;
+  uint16_t maxAvW;
+  uint8_t latestBin[40];
+  uint8_t latestBinLen;
+  bool hasLatestBin;
   uint8_t rx[560];
   uint16_t rxLen;
 };
@@ -89,6 +93,7 @@ bool uploadingNow = false;
 // Dynamic CPU power governor (160 MHz active -> 80 MHz single-client battery saver; NEVER sleeps with 2 players)
 uint8_t cpuMhz = 160;
 uint32_t lastActivityMs = 0;
+uint32_t lastMpTrafficMs = 0;
 uint32_t postRenderAtMs = 0;
 bool pendingRenderDrop = false;
 bool busyTransfer = false;
@@ -191,8 +196,11 @@ void pumpHttpStreams() {
     }
 
     int avW = s.client.availableForWrite();
-    // Reserve TCP buffer headroom for WebSocket S,/Q, frames when MP players are active
-    int minAv = (anyMp && !s.isProgmem) ? 512 : 128;
+    // Reserve TCP buffer headroom for WebSocket binary/text frames when MP players are driving
+    if (anyMp && !s.isProgmem && (now - lastMpTrafficMs < 1500)) {
+      if (avW < 1024) continue;
+    }
+    int minAv = (anyMp && !s.isProgmem) ? 1024 : 128;
     if (avW < minAv) continue;
 
     if (s.bufPos >= s.bufLen && s.remaining > 0) {
@@ -462,6 +470,9 @@ void dropSlot(int idx) {
   mpSlots[idx].role = "";
   mpSlots[idx].txFails = 0;
   mpSlots[idx].rxLen = 0;
+  mpSlots[idx].hasLatestBin = false;
+  mpSlots[idx].latestBinLen = 0;
+  mpSlots[idx].maxAvW = 0;
 
   if (idx == 0 && mpSlots[1].active) {
     // Promote surviving Client 2 -> Host (Client 1) cleanly so a passenger isn't stranded
@@ -471,6 +482,12 @@ void dropSlot(int idx) {
     mpSlots[0].active = true;
     mpSlots[0].txFails = mpSlots[1].txFails;
     mpSlots[0].lastSeenMs = mpSlots[1].lastSeenMs;
+    mpSlots[0].maxAvW = mpSlots[1].maxAvW;
+    mpSlots[0].latestBinLen = mpSlots[1].latestBinLen;
+    mpSlots[0].hasLatestBin = mpSlots[1].hasLatestBin;
+    if (mpSlots[1].hasLatestBin && mpSlots[1].latestBinLen > 0) {
+      memcpy(mpSlots[0].latestBin, mpSlots[1].latestBin, mpSlots[1].latestBinLen);
+    }
     mpSlots[0].rxLen = mpSlots[1].rxLen;
     if (mpSlots[1].rxLen > 0) memcpy(mpSlots[0].rx, mpSlots[1].rx, mpSlots[1].rxLen);
     mpSlots[1].sock = WiFiClient();
@@ -479,6 +496,9 @@ void dropSlot(int idx) {
     mpSlots[1].role = "";
     mpSlots[1].txFails = 0;
     mpSlots[1].rxLen = 0;
+    mpSlots[1].hasLatestBin = false;
+    mpSlots[1].latestBinLen = 0;
+    mpSlots[1].maxAvW = 0;
     sendWelcomeTo(0);
   } else if (mpSlots[1 - idx].active) {
     sendPeerState(1 - idx);
@@ -696,11 +716,84 @@ void acceptWsClient() {
   mpSlots[target].txFails = 0;
   mpSlots[target].lastSeenMs = now;
   mpSlots[target].rxLen = 0;
+  mpSlots[target].hasLatestBin = false;
+  mpSlots[target].latestBinLen = 0;
+  int initAv = mpSlots[target].sock.availableForWrite();
+  mpSlots[target].maxAvW = initAv > 0 ? static_cast<uint16_t>(initAv) : 0;
 
   markActivity(false);
   sendWelcomeTo(target);
   sendPeerState(1 - target);
   Serial.printf("MP client joined P%d (active=%u, cpu=%uMHz)\n", target + 1, activeSlotCount(), cpuMhz);
+}
+
+void flushLatestBin(int idx) {
+  MpSlot& sl = mpSlots[idx];
+  if (!sl.active || !sl.hasLatestBin || sl.latestBinLen == 0) return;
+  int avW = sl.sock.availableForWrite();
+  if (avW > static_cast<int>(sl.maxAvW)) sl.maxAvW = static_cast<uint16_t>(avW);
+  int need = static_cast<int>(sl.latestBinLen) + 4;
+  int minIdleAv = (sl.maxAvW > 192) ? static_cast<int>(sl.maxAvW) - 160 : need;
+  if (minIdleAv < need) minIdleAv = need;
+  if (avW < minIdleAv) return;
+  if (wsSendFrame(sl.sock, 0x2, reinterpret_cast<const char*>(sl.latestBin), sl.latestBinLen, true)) {
+    sl.hasLatestBin = false;
+    sl.latestBinLen = 0;
+    sl.txFails = 0;
+  }
+}
+
+void handleWsBinary(int idx, const uint8_t* msg, size_t len) {
+  uint32_t now = millis();
+  mpSlots[idx].lastSeenMs = now;
+  mpSlots[idx].txFails = 0;
+  lastActivityMs = now;
+  lastMpTrafficMs = now;
+  pendingRenderDrop = false;
+  if (cpuMhz != 160) setCpuMhz(160);
+  if (len == 0) return;
+
+  uint8_t typ = msg[0];
+  // 0x02: Binary RTT Ping-Pong echo (zero allocation, untouched)
+  if (typ == 0x02) {
+    wsSendFrame(mpSlots[idx].sock, 0x2, reinterpret_cast<const char*>(msg), len, true);
+    return;
+  }
+
+  // 0x01: State snapshot, 0x03: Passenger look — forward untouched, latest-wins (never queue old positions)
+  if (typ == 0x01 || typ == 0x03) {
+    int other = 1 - idx;
+    MpSlot& dst = mpSlots[other];
+    if (!dst.active || dst.role == "") return;
+    if (!dst.sock.connected()) {
+      dropSlot(other);
+      return;
+    }
+    int avW = dst.sock.availableForWrite();
+    if (avW > static_cast<int>(dst.maxAvW)) dst.maxAvW = static_cast<uint16_t>(avW);
+    int need = static_cast<int>(len) + 4;
+    int minIdleAv = (dst.maxAvW > 192) ? static_cast<int>(dst.maxAvW) - 160 : need;
+    if (minIdleAv < need) minIdleAv = need;
+
+    if (!dst.hasLatestBin && avW >= minIdleAv) {
+      if (wsSendFrame(dst.sock, 0x2, reinterpret_cast<const char*>(msg), len, true)) {
+        dst.txFails = 0;
+        return;
+      }
+    }
+    // Send buffer busy: drop any older unsent packet and keep ONLY the latest
+    if (typ == 0x01 && len <= sizeof(dst.latestBin)) {
+      memcpy(dst.latestBin, msg, len);
+      dst.latestBinLen = static_cast<uint8_t>(len);
+      dst.hasLatestBin = true;
+    }
+    if (avW < need) {
+      if (dst.txFails < 255) dst.txFails++;
+      if ((dst.txFails >= 12 && (now - dst.lastSeenMs > 2500)) || dst.txFails >= 40) {
+        dropSlot(other);
+      }
+    }
+  }
 }
 
 void readWsSlot(int idx) {
@@ -712,6 +805,8 @@ void readWsSlot(int idx) {
     dropSlot(idx);
     return;
   }
+
+  flushLatestBin(idx);
 
   for (int pass = 0; pass < 4 && sl.active; pass++) {
     int av = sl.sock.available();
@@ -760,8 +855,11 @@ void readWsSlot(int idx) {
         dropSlot(idx);
         return;
       } else if (op == 0x9) {
-        wsSendFrame(sl.sock, 0xA, payPtr, payLen, false);
+        wsSendFrame(sl.sock, 0xA, payPtr, payLen, true);
         sl.lastSeenMs = millis();
+      } else if (op == 0x2) {
+        handleWsBinary(idx, reinterpret_cast<const uint8_t*>(payPtr), payLen);
+        if (!sl.active) return;
       } else if (op == 0x1 || op == 0x0) {
         handleWsPayload(idx, payPtr, payLen);
         if (!sl.active) return;
@@ -774,6 +872,7 @@ void readWsSlot(int idx) {
     }
     if (sl.rxLen == processedBefore && av <= 0) break;
   }
+  flushLatestBin(idx);
 }
 
 void handleMpWs() {
@@ -1361,8 +1460,8 @@ void loop() {
   }
   flushDeferredKm(false);
 
-  // Power-saving CPU governor: stay 160 MHz whenever any WS client or transfer is active!
-  if (mpCnt >= 1 || clients >= 2 || activeHttpStreamCount() > 0) {
+  // CPU governor: stay 160 MHz whenever any station or WS client is connected
+  if (mpCnt >= 1 || clients >= 1 || activeHttpStreamCount() > 0) {
     if (cpuMhz != 160) setCpuMhz(160);
     lastActivityMs = now;
     pendingRenderDrop = false;
@@ -1386,4 +1485,5 @@ void loop() {
     ledPulseOn = false;
     digitalWrite(LED_BUILTIN, HIGH);
   }
+  yield();
 }

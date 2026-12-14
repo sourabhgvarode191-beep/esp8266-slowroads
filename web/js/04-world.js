@@ -12,61 +12,64 @@ let posFinalK=-1, negFinalK=0, lastNearestK=0;
 let terrainChunks=new Map(), roadChunks=new Map(), cloudChunks=new Map();
 
 function zoneType(s){
-  // Deterministic road zones every 420m: 0 Sweeper, 1 Sharp Hairpins, 2 Mountain Climb, 3 Bumpers & Approach
-  const z=Math.floor(s/420);
+  // Non-uniform organic road zones (noise-warped length so blocks never repeat evenly)
+  const n=S.noise;
+  const sw=s + (n?n.noise(s*0.0009,S.phases[1])*240:0);
+  const z=Math.floor(sw/480);
   const h=Math.abs(Math.sin(z*12.9898+S.seed*78.233)*43758.5453)%1;
   if(h<0.24)return 0;
-  if(h<0.54)return 1; // frequent sharp hairpins & S-corners
+  if(h<0.54)return 1; // hairpins & S-corners
   if(h<0.80)return 2; // steep mountain climb/descent
-  return 3;           // speed bumpers & scenic curves
+  return 3;           // speed bumpers & scenic sweepers
 }
 
 function rawTerrainH(x,z){
   const B=BIOMES[S.biomeIdx];
   const n=S.noise;
+  const wx=x + n.noise(x*0.00055,z*0.00055)*190;
+  const wz=z + n.noise(x*0.00055+19.3,z*0.00055-11.7)*190;
+  const regionScale=0.72 + 0.58*(n.noise(x*0.00042-7.1,z*0.00042+5.4)*0.5+0.5);
   if(B.mode===0){
-    const big=n.fbm(x*0.0015,z*0.0015,4);
-    const med=n.fbm(x*0.0048+13,z*0.0048-7,3)*0.36;
-    return (big+med)*B.amp + 6;
+    const big=n.fbm(wx*0.0014,wz*0.0014,4);
+    const med=n.fbm(wx*0.0046+13,wz*0.0046-7,3)*0.38;
+    return (big+med)*B.amp*regionScale + 6;
   }
   if(B.mode===1){
-    const base=n.fbm(x*0.0015,z*0.0015,4);
-    const t=base*3.5;
+    const base=n.fbm(wx*0.0014,wz*0.0014,4);
+    const t=base*3.6;
     const step=Math.floor(t)+smooth(0.25,0.75,t-Math.floor(t));
-    const detail=n.fbm(x*0.008,z*0.008,2)*0.15;
-    return (step*0.28+detail)*B.amp;
+    const detail=n.fbm(wx*0.008,wz*0.008,2)*0.16;
+    return (step*0.28+detail)*B.amp*regionScale;
   }
   if(B.mode===2){
-    const r=n.ridged(x*0.0017,z*0.0017,4);
-    const v=n.fbm(x*0.0009+5,z*0.0009-3,3)*0.45;
-    return (r*1.18+v)*B.amp + 10;
+    const r=n.ridged(wx*0.0016,wz*0.0016,4);
+    const v=n.fbm(wx*0.0009+5,wz*0.0009-3,3)*0.45;
+    return (r*1.18+v)*B.amp*regionScale + 10;
   }
   if(B.mode===4){ // Highlands steep hills & valleys
-    const h1=n.ridged(x*0.0021+7,z*0.0021-4,4);
-    const h2=n.fbm(x*0.0045-2,z*0.0045+9,3)*0.40;
-    return (h1*0.95+h2)*B.amp + 8;
+    const h1=n.ridged(wx*0.0020+7,wz*0.0020-4,4);
+    const h2=n.fbm(wx*0.0044-2,wz*0.0044+9,3)*0.42;
+    return (h1*0.95+h2)*B.amp*regionScale + 8;
   }
-  const coastBias=Math.sin(x*0.0011+S.phases[0])*14 + n.fbm(x*0.0013,z*0.0013,4)*B.amp;
-  const shore=n.fbm(x*0.0042-9,z*0.0042+11,3)*12;
+  const coastBias=Math.sin(wx*0.0011+S.phases[0])*14 + n.fbm(wx*0.0013,wz*0.0013,4)*B.amp*regionScale;
+  const shore=n.fbm(wx*0.0042-9,wz*0.0042+11,3)*12;
   return coastBias+shore-4;
 }
 
 function roadCurvature(s, angle){
   const p=S.phases;
+  const n=S.noise;
+  const sw=s + (n?n.fbm(s*0.0013,p[4],2)*160:0);
   const zt=zoneType(s);
-  const localPos=(((s%420)+420)%420)/420;
-  const zBlend=Math.sin(localPos*Math.PI); // smoothly ramps zone intensity 0->1->0
-  let c=(
-    0.0068*Math.sin(s*0.0041+p[0])+
-    0.0056*Math.sin(s*0.0097+p[1])+
-    0.0044*Math.sin(s*0.0225+p[2])+
-    0.0024*Math.cos(s*0.0017+p[3])
-  );
+  const localPos=(((sw%480)+480)%480)/480;
+  const zBlend=Math.sin(localPos*Math.PI);
+  const nCurv=n?(n.fbm(s*0.0022,p[0],3)*0.014 + n.noise(s*0.0068,p[2])*0.009):0;
+  let c=nCurv + 0.0048*Math.sin(sw*0.0053+p[1]) + 0.0034*Math.cos(sw*0.0137+p[3]);
   // Sharp hairpin & switchback corners in Zone 1 & Zone 2!
   if(zt===1){
-    c += zBlend*(0.0175*Math.sin(s*0.029+p[1]) + 0.0105*Math.cos(s*0.047+p[2]));
+    c += zBlend*(0.0175*Math.sin(sw*0.027+p[1]) + 0.0105*Math.cos(sw*0.044+p[2]));
   }else if(zt===2){
-    c += zBlend*(0.0125*Math.sin(s*0.024+p[0]));
+    c += zBlend*(0.0125*Math.sin(sw*0.022+p[0]));
   }else if(zt===3){
     c *= 0.55;
   }
